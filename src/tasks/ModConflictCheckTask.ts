@@ -111,7 +111,7 @@ export class ModConflictCheckTask implements ITask {
         if (enabledProfileMods.length === 0) {
             await context.setMessage(t('No enabled mods'));
             ConflictService.clearAll();
-            ConflictService.setOutdated(null);
+            ConflictService.cancelOutdated();
             await context.updateProgress(100);
             return;
         }
@@ -177,7 +177,7 @@ export class ModConflictCheckTask implements ITask {
             await context.setMessage(t('conflict.notEnoughMods'));
             ConflictService.clearAll();
             ConflictService.setDiffContext({gameName, gamePakPath, mods: modInfoList});
-            await this.checkOutdated(context, modInfoList, modMeta, gameName, gamePakPath);
+            this.startOutdatedCheck(modInfoList, modMeta, gameName, gamePakPath);
             await context.updateProgress(100);
             return;
         }
@@ -247,7 +247,7 @@ export class ModConflictCheckTask implements ITask {
             throw new Error(`${t('Conflict check failed')}: ${error}`);
         }
 
-        await this.checkOutdated(context, modInfoList, modMeta, gameName, gamePakPath);
+        this.startOutdatedCheck(modInfoList, modMeta, gameName, gamePakPath);
         await context.updateProgress(100);
     }
 
@@ -255,37 +255,32 @@ export class ModConflictCheckTask implements ITask {
      * Compare every game file the mods replace with the game's current version: a copy that
      * lacks rows, functions, events, variables or strings the game has now was most likely made
      * for an older version, and while it's used, what the game added to that file is gone.
+     * Runs after the conflict check without holding it up: the report fills in its section
+     * when this is done (ConflictService.whenOutdatedSettled).
      */
-    private async checkOutdated(
-        context: ITaskContext,
+    private startOutdatedCheck(
         mods: ConflictCheckModInfo[],
         meta: Map<number, ConflictModMeta>,
         gameName: string | undefined,
         gamePakPath: string | undefined,
-    ): Promise<void> {
+    ): void {
         // Big audio paks only hold sounds, which aren't compared
         const candidates = mods.filter(m => !meta.get(m.mod_id)?.audioOnly);
         if (!gamePakPath || candidates.length === 0) {
-            ConflictService.setOutdated(null);
+            ConflictService.cancelOutdated();
             return;
         }
-        await context.setMessage(t('conflict.checkingOutdated'));
-        try {
-            const results = await BackendRuntimeApi.invoke<ModOutdated[]>('check_outdated_copies', {
-                gameName: gameName ?? null,
-                gamePakPath,
-                mods: candidates.map(m => ({modId: m.mod_id, cachePath: m.cache_path, isUnpacked: m.is_unpacked})),
-            });
-            ConflictService.setOutdated(results, meta);
-            const count = results.filter(r => r.files.length > 0).length;
-            const conflicts = ConflictService.getAllConflicts().length;
-            const parts = [conflicts > 0 ? `${t('Detected')} ${conflicts} ${t('mods with conflicts')}` : t('No conflicts detected')];
-            if (count > 0) parts.push(t('conflict.outdated.statusCount', {count}));
-            await context.setMessage(parts.join(' · '));
-        } catch (error) {
+        const run = ConflictService.beginOutdated();
+        BackendRuntimeApi.invoke<ModOutdated[]>('check_outdated_copies', {
+            gameName: gameName ?? null,
+            gamePakPath,
+            mods: candidates.map(m => ({modId: m.mod_id, cachePath: m.cache_path, isUnpacked: m.is_unpacked})),
+        }).then(results => {
+            ConflictService.setOutdated(results, meta, run);
+        }).catch(error => {
             // Only this extra check is missing; the conflict results stand
             console.warn('Checking mods against the game version failed:', error);
-            ConflictService.setOutdated(null);
-        }
+            ConflictService.setOutdated(null, undefined, run);
+        });
     }
 }

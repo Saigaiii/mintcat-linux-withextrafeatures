@@ -790,16 +790,18 @@ export class HomePage extends BasePage<any, ModListPageState> {
                 return;
             }
             const found = ConflictService.getAllConflicts().length;
-            const outdated = ConflictService.allOutdated().length;
             await logActivity(found ? 'warning' : 'success', found ? t("log.conflicts.found", {count: found}) : t("log.conflicts.none"), undefined, 'conflicts');
+            // The report opens now; its "older than the game" part fills in when that check ends
+            if (found > 0) this.showConflictReport();
+            await ConflictService.whenOutdatedSettled();
+            const outdated = ConflictService.allOutdated().length;
             if (outdated > 0) {
                 await logActivity('warning', t("log.conflicts.outdated", {count: outdated}), undefined, 'conflicts');
             }
-            if (found === 0 && outdated === 0) {
-                message.success(t("No conflicts detected"));
-                return;
+            if (found === 0) {
+                if (outdated === 0) message.success(t("No conflicts detected"));
+                else this.showConflictReport();
             }
-            this.showConflictReport();
         } catch (e) {
             console.warn('[HomePage] Conflict check result unavailable', e);
         }

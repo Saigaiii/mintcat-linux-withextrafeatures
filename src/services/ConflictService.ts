@@ -133,6 +133,10 @@ let diffContext: ConflictDiffContext | null = null;
 const outdatedMap = new Map<number, ModOutdated>();
 /** The last check compared the mods with the game's current files */
 let outdatedChecked = false;
+/** The comparison with the game's files runs after the conflict check; which run is current */
+let outdatedRun = 0;
+let outdatedPending = false;
+let outdatedWaiters: (() => void)[] = [];
 
 /**
  * How much a conflict matters:
@@ -553,8 +557,40 @@ export class ConflictService {
         return Array.from(conflictMap.values()).some(info => info.gameChecked);
     }
 
-    /** Mods' copies of game files that lack what the current game version has (from the last check) */
-    static setOutdated(results: ModOutdated[] | null, names?: Map<number, ConflictModMeta>): void {
+    /** A comparison with the game's files starts: results of earlier ones are ignored from now on */
+    static beginOutdated(): number {
+        outdatedRun++;
+        outdatedPending = true;
+        bumpConflictVersion();
+        return outdatedRun;
+    }
+
+    /** No comparison this time: forget earlier results, and drop those of a run still going */
+    static cancelOutdated(): void {
+        outdatedRun++;
+        this.setOutdated(null);
+    }
+
+    static isOutdatedPending(): boolean {
+        return outdatedPending;
+    }
+
+    /** Resolves when the running comparison with the game's files (if any) has finished */
+    static whenOutdatedSettled(): Promise<void> {
+        if (!outdatedPending) return Promise.resolve();
+        return new Promise(resolve => outdatedWaiters.push(resolve));
+    }
+
+    /**
+     * Mods' copies of game files that lack what the current game version has (from the last
+     * check); `run` from beginOutdated: a result of an older run is dropped
+     */
+    static setOutdated(results: ModOutdated[] | null, names?: Map<number, ConflictModMeta>, run?: number): void {
+        if (run !== undefined && run !== outdatedRun) return;
+        outdatedPending = false;
+        const waiters = outdatedWaiters;
+        outdatedWaiters = [];
+        waiters.forEach(w => w());
         outdatedMap.clear();
         outdatedChecked = results !== null;
         if (names) names.forEach((value, key) => {

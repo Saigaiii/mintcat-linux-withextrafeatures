@@ -484,12 +484,26 @@ export function OutdatedDetails({modId, embedded = false}: { modId: number; embe
     );
 }
 
+/** `_version` makes store changes a dependency for the React Compiler */
+function outdatedPendingAt(_version: number): boolean {
+    return ConflictService.isOutdatedPending();
+}
+
 /** Mods whose copies of game files are older than the game, for the report */
 function OutdatedSection() {
     const version = useConflictVersion();
     const list = useMemo(() => ConflictService.allOutdated(),
         // eslint-disable-next-line react-hooks/exhaustive-deps
         [version]);
+    const pending = outdatedPendingAt(version);
+    if (pending) {
+        return (
+            <Flex gap={8} align="center">
+                <Spin size="small"/>
+                <Typography.Text type="secondary" style={{fontSize: 12}}>{t("conflict.checkingOutdated")}</Typography.Text>
+            </Flex>
+        );
+    }
     if (list.length === 0) return null;
     return (
         <Flex vertical gap={4}>
