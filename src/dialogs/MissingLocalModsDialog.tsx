@@ -6,7 +6,7 @@
 import {useEffect, useState} from "react";
 import {t} from "i18next";
 import {Alert, Button, Checkbox, Flex, message, Modal, Tag, Tooltip, Typography} from "antd";
-import {FileSearchOutlined, ReloadOutlined} from "@ant-design/icons";
+import {CloudDownloadOutlined, FileSearchOutlined, ReloadOutlined} from "@ant-design/icons";
 import type {MissingLocalMod} from "@/services/MissingLocalMods";
 import {formatBytes} from "@/services/Downloads";
 
@@ -18,11 +18,13 @@ export interface MissingLocalModsDialogProps {
     onRescan: () => Promise<MissingLocalMod[]>;
     /** Pick the mod's file; resolves when done (found or not) */
     onLocate: (modId: number) => Promise<void>;
+    /** Download a Pak Hub mod's file again; resolves when done (downloaded or not) */
+    onDownload: (modId: number) => Promise<void>;
     /** Remove these from the list; resolves with how many were removed */
     onClear: (mods: MissingLocalMod[]) => Promise<number>;
 }
 
-export function MissingLocalModsDialog({mods, onClose, onRescan, onLocate, onClear}: MissingLocalModsDialogProps) {
+export function MissingLocalModsDialog({mods, onClose, onRescan, onLocate, onDownload, onClear}: MissingLocalModsDialogProps) {
     const [list, setList] = useState<MissingLocalMod[]>([]);
     const [keep, setKeep] = useState<Set<number>>(new Set());
     const [busy, setBusy] = useState<"" | "scan" | "clear" | number>("");
@@ -56,6 +58,16 @@ export function MissingLocalModsDialog({mods, onClose, onRescan, onLocate, onCle
         setBusy(modId);
         try {
             await onLocate(modId);
+        } finally {
+            setBusy("");
+        }
+        await rescan();
+    };
+
+    const download = async (modId: number) => {
+        setBusy(modId);
+        try {
+            await onDownload(modId);
         } finally {
             setBusy("");
         }
@@ -137,11 +149,21 @@ export function MissingLocalModsDialog({mods, onClose, onRescan, onLocate, onCle
                                         {mod.path || t("missingLocal.noPath")}
                                     </Typography.Text>
                                 </Flex>
-                                <Button size="small" icon={<FileSearchOutlined/>} loading={busy === mod.modId}
-                                        disabled={!!busy && busy !== mod.modId}
-                                        onClick={() => void locate(mod.modId)}>
-                                    {t("missingLocal.locate")}
-                                </Button>
+                                <Flex vertical gap={4}>
+                                    {mod.pakHub &&
+                                        <Tooltip title={t("missingLocal.downloadAgainTip", {site: mod.pakHub})}>
+                                            <Button size="small" icon={<CloudDownloadOutlined/>} loading={busy === mod.modId}
+                                                    disabled={!!busy && busy !== mod.modId}
+                                                    onClick={() => void download(mod.modId)}>
+                                                {t("missingLocal.downloadAgain")}
+                                            </Button>
+                                        </Tooltip>}
+                                    <Button size="small" icon={<FileSearchOutlined/>} loading={busy === mod.modId && !mod.pakHub}
+                                            disabled={!!busy && busy !== mod.modId}
+                                            onClick={() => void locate(mod.modId)}>
+                                        {t("missingLocal.locate")}
+                                    </Button>
+                                </Flex>
                             </Flex>
                         ))}
                     </Flex>

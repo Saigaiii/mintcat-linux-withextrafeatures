@@ -775,6 +775,28 @@ export class HomePage extends BasePage<any, ModListPageState> {
         this.setState({missingLocalMods: missing});
     }
 
+    /** A missing local mod from Pak Hub: download its file again from its post */
+    @autoBind
+    private async downloadMissingAgain(modId: number): Promise<void> {
+        const mod = await this.getModById(modId);
+        if (!mod) return;
+        const name = mod.displayName || fileNameOf(localModPath(mod));
+        const hide = message.loading(t("profileTransfer.downloading", {name}), 0);
+        try {
+            const r = await RepositoryUpdates.downloadAgain(mod);
+            if (r.status === 'ok') message.success(t(r.newer ? "missingLocal.downloadedNewer" : "missingLocal.downloadedAgain", {name}));
+            else message.warning(t(r.status === 'gone' ? "missingLocal.downloadGone" : "profileTransfer.pakHubNoLink", {name}));
+        } catch (e) {
+            const reason = e instanceof Error ? e.message : String(e);
+            message.error(t("missingLocal.downloadFailed", {name, reason}));
+            await logActivity('error', t("missingLocal.downloadFailed", {name, reason}), undefined, 'repository');
+        } finally {
+            hide();
+        }
+        await ModUpdateService.recheckLocalModFiles();
+        await this.updateTreeView();
+    }
+
     @autoBind
     private async clearMissingLocalMods(mods: MissingLocalMod[]): Promise<number> {
         const removed = await removeMissingLocalMods(mods);
@@ -2267,6 +2289,7 @@ export class HomePage extends BasePage<any, ModListPageState> {
                                         onClose={() => this.setState({missingLocalMods: null})}
                                         onRescan={findMissingLocalMods}
                                         onLocate={(modId) => this.relocateLocalMod(modId)}
+                                        onDownload={this.downloadMissingAgain}
                                         onClear={this.clearMissingLocalMods}/>
                 <Spin spinning={this.state.loading}
                       delay={500}

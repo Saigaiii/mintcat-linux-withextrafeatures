@@ -12,6 +12,8 @@ import {fileNameOf, localModPath} from "@/services/LocalModRelocation";
 import {describeFolders} from "@/services/MintImport";
 import {foldersInTreeOrder} from "@/services/ProfileTransfer";
 import {logActivity} from "@/services/ActivityLog";
+import {RepositoryUpdates} from "@/services/RepositoryUpdates";
+import {RepositoryStore} from "@/apis/repositories";
 
 export type MissingLocalMod = {
     modId: number;
@@ -24,7 +26,19 @@ export type MissingLocalMod = {
     enabled: boolean;
     /** Bytes, when known (0: not known) */
     size: number;
+    /** It came from this Pak Hub style site, so it can be downloaded again */
+    pakHub?: string;
 };
+
+/** The site a local mod's Pak Hub link points at, when that site is still one of yours */
+async function pakHubSite(mod: Parameters<typeof RepositoryUpdates.getLink>[0]): Promise<string | undefined> {
+    try {
+        const link = await RepositoryUpdates.getLink(mod);
+        return link ? (await RepositoryStore.get(link.repoId))?.name : undefined;
+    } catch {
+        return undefined;
+    }
+}
 
 async function fileThere(path: string): Promise<boolean> {
     if (!path) return false;
@@ -57,9 +71,10 @@ export async function findMissingLocalMods(): Promise<MissingLocalMod[]> {
     const entryOf = new Map(entries.map(e => [e.modId, e]));
 
     const checked = await Promise.all(mods.map(async m => ({mod: m, there: await fileThere(localModPath(m))})));
-    return checked
-        .filter(c => !c.there)
-        .map(({mod}) => {
+    const missing = checked.filter(c => !c.there).map(c => c.mod);
+    const sites = new Map(await Promise.all(missing.map(async m => [m.modId!, await pakHubSite(m)] as const)));
+    return missing
+        .map(mod => {
             const entry = entryOf.get(mod.modId!);
             const path = localModPath(mod);
             return {
@@ -69,6 +84,7 @@ export async function findMissingLocalMods(): Promise<MissingLocalMod[]> {
                 folder: entry?.parentFolderId != null ? folderPath.get(entry.parentFolderId) ?? "" : "",
                 enabled: entry?.isEnabled ?? true,
                 size: mod.download?.fileSize ?? 0,
+                pakHub: sites.get(mod.modId!),
                 rank: entry?.parentFolderId != null ? folderRank.get(entry.parentFolderId) ?? 0 : -1,
                 order: entry?.sortOrder ?? 0,
             };

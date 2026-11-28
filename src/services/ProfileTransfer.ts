@@ -26,6 +26,7 @@ import type {ProfileData, ProfileFolderData} from "@/storage/dao/ProfileDAO";
 import type {CompleteModData} from "@/storage/dao/ModDAO";
 import type {ModInfo} from "@/apis/modio/ModInfo";
 import {RepositoryUpdates, type RepositoryLink} from "@/services/RepositoryUpdates";
+import {normalizeRepositoryUrl, RepositoryStore, SUGGESTED_REPOSITORIES, type ModRepository, type RepositoryGame} from "@/apis/repositories";
 
 export const PROFILE_FILE_FORMAT = "mintcat-profile";
 export const PROFILE_FILE_VERSION = 1;
@@ -68,8 +69,15 @@ export interface PortableMod {
     platformId?: number;
     /** Local mods */
     file?: PortableFile;
-    /** Local mods from Pak Hub: the post it came from (for its update check) */
-    pakHub?: RepositoryLink;
+    /** Local mods from Pak Hub: the post it came from (for its update check, or to download it again) */
+    pakHub?: PortablePakHub;
+}
+
+/** A Pak Hub link in a profile file: the post, and the site it is on (site ids differ between computers) */
+export interface PortablePakHub extends RepositoryLink {
+    baseUrl?: string;
+    siteName?: string;
+    siteGame?: RepositoryGame;
 }
 
 export interface PortableProfile {
@@ -195,7 +203,10 @@ export async function buildPortableProfile(profileId: number, app: string): Prom
             item.url = path;
             item.file = {name: fileNameOf(path), size: await fileSize(path, mod.download?.fileSize ?? 0), path};
             const link = await RepositoryUpdates.getLink(mod).catch(() => undefined);
-            if (link) item.pakHub = {...link};
+            if (link) {
+                const site = await RepositoryStore.get(link.repoId).catch(() => undefined);
+                item.pakHub = {...link, ...(site ? {baseUrl: site.baseUrl, siteName: site.name, siteGame: site.game} : {})};
+            }
         } else if (mod.sourceType === ModSourceType.Modio && mod.platformId > 0) {
             item.platformId = mod.platformId;
         } else if (mod.sourceType === ModSourceType.Nexusmods) {
@@ -274,6 +285,9 @@ export function parsePortableProfile(text: string): PortableProfile {
                         repoId: str(hub.repoId, 200), slug: str(hub.slug, 300), filename: str(hub.filename, 300),
                         ...(typeof hub.postedAt === "string" ? {postedAt: str(hub.postedAt, 64)} : {}),
                         ...(Number(hub.sizeBytes) > 0 ? {sizeBytes: Number(hub.sizeBytes)} : {}),
+                        ...(typeof hub.baseUrl === "string" && /^https?:\/\//i.test(hub.baseUrl) ? {baseUrl: str(hub.baseUrl, 300)} : {}),
+                        ...(typeof hub.siteName === "string" ? {siteName: str(hub.siteName, 100)} : {}),
+                        ...(hub.siteGame === "drg" || hub.siteGame === "rc" ? {siteGame: hub.siteGame} : {}),
                         via: "added",
                     };
                 }
@@ -329,7 +343,18 @@ export type ImportItemState =
     /** local: a file with that name was found somewhere else */
     | "foundElsewhere"
     /** local: not found, has to be copied over */
-    | "missing";
+    | "missing"
+    /** local: not found, downloaded again from the Pak Hub post it came from */
+    | "download";
+
+/** The Pak Hub style site a local mod came from, on this computer */
+export interface ImportSite {
+    /** Its id here; none when it isn't one of this computer's mod sites yet */
+    id?: string;
+    name: string;
+    baseUrl: string;
+    game: RepositoryGame;
+}
 
 export interface ImportItem {
     mod: PortableMod;
@@ -342,7 +367,35 @@ export interface ImportItem {
     sizeDiffers?: boolean;
     /** Not a .pak/.zip: never looked for or added (a profile file can't make MINTCAT use other files) */
     notModFile?: boolean;
+    /** Local mods from Pak Hub: the site here (only sites you added, or the ones MINTCAT suggests) */
+    site?: ImportSite;
     folderPath: string;
+}
+
+function sameSite(a: string, b: string): boolean {
+    try {
+        return normalizeRepositoryUrl(a).toLowerCase() === normalizeRepositoryUrl(b).toLowerCase();
+    } catch {
+        return false;
+    }
+}
+
+/**
+ * The site a Pak Hub link points at, on this computer: one of your mod sites, or a site MINTCAT
+ * suggests (added when importing). Other sites aren't used: a profile file can't make MINTCAT
+ * download from anywhere it names.
+ */
+export function siteFor(hub: PortablePakHub, sites: ModRepository[]): ImportSite | undefined {
+    if (hub.baseUrl) {
+        const mine = sites.find(r => sameSite(r.baseUrl, hub.baseUrl!));
+        if (mine) return {id: mine.id, name: mine.name, baseUrl: mine.baseUrl, game: mine.game};
+        const suggested = SUGGESTED_REPOSITORIES.find(r => sameSite(r.url, hub.baseUrl!));
+        if (suggested) return {name: suggested.name, baseUrl: suggested.url, game: hub.siteGame ?? suggested.game};
+        return undefined;
+    }
+    // files from build 38 name the site only by its id
+    const byId = sites.find(r => r.id === hub.repoId);
+    return byId ? {id: byId.id, name: byId.name, baseUrl: byId.baseUrl, game: byId.game} : undefined;
 }
 
 export interface ImportPlan {
@@ -450,6 +503,7 @@ export async function planProfileImport(data: PortableProfile, lookIn: string[] 
     const paths = folderPaths(data.folders);
     const here = await modsHere();
     const roots = [...new Set([...lookIn, ...here.localFolders])];
+    const sites = data.mods.some(m => m.pakHub) ? await RepositoryStore.list().catch(() => [] as ModRepository[]) : [];
 
     const items: ImportItem[] = [];
     for (const mod of modsInListOrder(data.mods, data.folders)) {
@@ -483,7 +537,9 @@ export async function planProfileImport(data: PortableProfile, lookIn: string[] 
                 sizeDiffers = picked.sizeDiffers;
             }
         }
-        items.push({mod, state, path, sizeDiffers, modId: path ? here.localByFile.get(path) : undefined, folderPath});
+        const site = mod.pakHub ? siteFor(mod.pakHub, sites) : undefined;
+        if (state === "missing" && site) state = "download";
+        items.push({mod, state, path, sizeDiffers, modId: path ? here.localByFile.get(path) : undefined, site, folderPath});
     }
     return {data, items, otherGame};
 }
@@ -497,6 +553,10 @@ export function summarizePlan(plan: ImportPlan) {
         online: count("online"),
         found: count("found") + count("foundElsewhere"),
         missing: count("missing"),
+        /** Local files downloaded again from Pak Hub */
+        download: count("download"),
+        /** Pak Hub style sites added to this computer's mod sites for those */
+        newSites: [...new Set(plan.items.filter(i => i.state === "download" && i.site && !i.site.id).map(i => i.site!.name))],
         /** Entries that aren't .pak/.zip files: left out */
         ignored: plan.items.filter(i => i.notModFile).length,
         sizeDiffers: plan.items.filter(i => i.sizeDiffers).length,
@@ -525,6 +585,10 @@ export interface ProfileImportResult {
     skipped: string[];
     /** Entries left out: not .pak/.zip files */
     ignored: string[];
+    /** Local files downloaded again from Pak Hub */
+    downloaded: string[];
+    /** ... and the ones that couldn't be */
+    downloadFailed: { item: string; reason: string }[];
     brokenLinks: string[];
     failed: { item: string; reason: string }[];
     stopped: boolean;
@@ -540,6 +604,10 @@ export interface ImportAdders {
     addModio(profile: ProfileData, info: ModInfo, folderId: number): Promise<number | undefined>;
     /** Remember the Pak Hub post a local mod came from (when it has no link here yet) */
     linkPakHub(modId: number, link: RepositoryLink): Promise<void>;
+    /** Add a site to this computer's mod sites; its id */
+    addSite(site: ImportSite): Promise<string>;
+    /** Download a linked local mod's file again */
+    downloadAgain(modId: number): Promise<{ status: 'ok'; newer: boolean } | { status: 'notLinked' | 'gone' }>;
 }
 
 export const defaultAdders: ImportAdders = {
@@ -557,6 +625,20 @@ export const defaultAdders: ImportAdders = {
     async linkPakHub(modId, link) {
         // a link made on this computer stays
         if (!(await RepositoryUpdates.getLink({modId} as CompleteModData))) await RepositoryUpdates.setLink(modId, link);
+    },
+    async addSite(site) {
+        try {
+            return (await RepositoryStore.add({name: site.name, url: site.baseUrl, game: site.game})).id;
+        } catch (e) {
+            const same = (await RepositoryStore.list()).find(r => sameSite(r.baseUrl, site.baseUrl));
+            if (same) return same.id;
+            throw e;
+        }
+    },
+    async downloadAgain(modId) {
+        const mod = await (await StorageAPI.getMods()).getCompleteModData(modId);
+        if (!mod) return {status: 'notLinked'};
+        return RepositoryUpdates.downloadAgain(mod);
     },
 };
 
@@ -612,7 +694,8 @@ export async function runProfileImport(
 ): Promise<ProfileImportResult> {
     const name = options.name.trim();
     const result: ProfileImportResult = {
-        profileName: name, added: 0, linked: 0, missingAdded: [], skipped: [], ignored: [], brokenLinks: [], failed: [], stopped: false,
+        profileName: name, added: 0, linked: 0, missingAdded: [], skipped: [], ignored: [], downloaded: [], downloadFailed: [],
+        brokenLinks: [], failed: [], stopped: false,
     };
     if (plan.otherGame) throw new Error(t("profileTransfer.otherGame", {game: plan.otherGame}));
     if (!name) throw new Error(t("profile.nameEmpty"));
@@ -681,8 +764,29 @@ export async function runProfileImport(
     };
 
     /** The Pak Hub post a local mod came from, when this computer has no link for it */
-    const keepPakHub = async (modId: number, mod: PortableMod) => {
-        if (mod.pakHub) await adders.linkPakHub(modId, mod.pakHub).catch(e => console.warn('[ProfileTransfer] Pak Hub link not kept', e));
+    const keepPakHub = async (modId: number, item: ImportItem, addSite = false) => {
+        const hub = item.mod.pakHub;
+        if (!hub || !item.site) return;
+        try {
+            const repoId = item.site.id ?? (addSite ? await siteIdFor(item.site) : undefined);
+            if (!repoId) return;
+            const {baseUrl: _b, siteName: _n, siteGame: _g, ...link} = hub;
+            await adders.linkPakHub(modId, {...link, repoId, via: "added"});
+        } catch (e) {
+            console.warn('[ProfileTransfer] Pak Hub link not kept', e);
+            if (addSite) throw e;
+        }
+    };
+    /** Sites added while importing, by address */
+    const addedSites = new Map<string, Promise<string>>();
+    const siteIdFor = (site: ImportSite): Promise<string> => {
+        const key = site.baseUrl.toLowerCase();
+        let pending = addedSites.get(key);
+        if (!pending) {
+            pending = adders.addSite(site);
+            addedSites.set(key, pending);
+        }
+        return pending;
     };
 
     // Mods this computer has: into the profile together, before the rest (a mod added later
@@ -702,7 +806,29 @@ export async function runProfileImport(
     }
     await profiles.addModsToProfile(rows);
     result.linked += handled.size;
-    for (const item of handled) if (item.mod.pakHub) await keepPakHub(item.modId!, item.mod);
+    for (const item of handled) if (item.mod.pakHub) await keepPakHub(item.modId!, item);
+
+    /**
+     * A local mod whose file isn't here, with its old place: the list shows it as missing until
+     * its file is located (or downloaded). Its id, or undefined when it couldn't be saved.
+     */
+    const addAsMissing = async (mod: PortableMod, fileName: string, folderId: number): Promise<number | undefined> => {
+        const oldPath = mod.file?.path || mod.url;
+        const existing = await modsApi.getModByUrl(oldPath);
+        let modId = existing?.modId ?? undefined;
+        if (modId == null) {
+            const saved = await ModService.addModFromPath(oldPath, fileName, profile.id!, folderId);
+            modId = saved.modId ?? undefined;
+            if (modId == null) return undefined;
+            if ((mod.file?.size ?? 0) > 0) {
+                await modsApi.upsertModDownload({modId, cachePath: oldPath, fileSize: mod.file!.size, downloadProgress: 100});
+            }
+            await keepName(modId, mod, fileName);
+        }
+        await modsApi.upsertModStatus({modId, isLocalNotFound: true});
+        await place(modId, mod, folderId);
+        return modId;
+    };
 
     let lastError = "";
     let sameErrors = 0;
@@ -806,7 +932,7 @@ export async function runProfileImport(
                     continue;
                 }
                 await place(after.modId, mod, folderId);
-                await keepPakHub(after.modId, mod);
+                await keepPakHub(after.modId, item);
                 if (!before) {
                     await keepName(after.modId, mod, fileNameOf(item.path));
                     result.added++;
@@ -815,29 +941,39 @@ export async function runProfileImport(
                 }
                 continue;
             }
-            if (!options.addMissing) {
-                result.skipped.push(fileName);
-                continue;
-            }
-            // Added with its old place: the list shows it as missing until it is located
-            const oldPath = mod.file?.path || mod.url;
-            const existing = await modsApi.getModByUrl(oldPath);
-            let modId = existing?.modId ?? undefined;
-            if (modId == null) {
-                const saved = await ModService.addModFromPath(oldPath, fileName, profile.id, folderId);
-                modId = saved.modId ?? undefined;
+            if (item.state === "download") {
+                // In the list (as missing) first, so the download has a mod to point at
+                const modId = await addAsMissing(mod, fileName, folderId);
                 if (modId == null) {
                     result.skipped.push(fileName);
                     continue;
                 }
-                if ((mod.file?.size ?? 0) > 0) {
-                    await modsApi.upsertModDownload({modId, cachePath: oldPath, fileSize: mod.file!.size, downloadProgress: 100});
+                onProgress(done, total, t("profileTransfer.downloading", {name: fileName}));
+                try {
+                    await keepPakHub(modId, item, true);
+                    const r = await adders.downloadAgain(modId);
+                    if (r.status !== "ok") throw new Error(t(r.status === "gone" ? "profileTransfer.pakHubGone" : "profileTransfer.pakHubNoLink"));
+                    result.downloaded.push(r.newer ? t("profileTransfer.newerUpload", {name: fileName}) : fileName);
+                    result.added++;
+                } catch (e) {
+                    const reason = e instanceof Error ? e.message : String(e);
+                    result.downloadFailed.push({item: fileName, reason});
+                    await logActivity('error', t("repo.downloadFailed", {name: fileName, reason}), mod.pakHub?.slug, 'import');
+                    if (options.addMissing) result.missingAdded.push(fileName);
+                    else await profiles.removeModFromProfile(profile.id!, modId);
                 }
-                await keepName(modId, mod, fileName);
+                continue;
             }
-            await keepPakHub(modId, mod);
-            await modsApi.upsertModStatus({modId, isLocalNotFound: true});
-            await place(modId, mod, folderId);
+            if (!options.addMissing) {
+                result.skipped.push(fileName);
+                continue;
+            }
+            const modId = await addAsMissing(mod, fileName, folderId);
+            if (modId == null) {
+                result.skipped.push(fileName);
+                continue;
+            }
+            await keepPakHub(modId, item);
             result.missingAdded.push(fileName);
         } catch (e) {
             const reason = e instanceof Error ? e.message : String(e);

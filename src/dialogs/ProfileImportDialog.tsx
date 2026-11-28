@@ -81,7 +81,7 @@ function readError(e: unknown): string {
     return t("profileTransfer.readFailed", {reason: text});
 }
 
-function ResultList({title, items, type}: { title: string; items: string[]; type: "danger" | "warning" }) {
+function ResultList({title, items, type}: { title: string; items: string[]; type: "danger" | "warning" | "success" }) {
     if (items.length === 0) return null;
     return (
         <Flex vertical gap={2}>
@@ -93,7 +93,7 @@ function ResultList({title, items, type}: { title: string; items: string[]; type
     );
 }
 
-const STATE_ORDER: Record<string, number> = {missing: 0, foundElsewhere: 1, found: 2};
+const STATE_ORDER: Record<string, number> = {missing: 0, download: 1, foundElsewhere: 2, found: 3};
 
 /** One local mod in the preview */
 function LocalFileRow({item}: { item: ImportItem }) {
@@ -102,6 +102,8 @@ function LocalFileRow({item}: { item: ImportItem }) {
         ? <Tooltip title={t("profileTransfer.notModFileTip")}><Tag color="default" style={{marginInlineEnd: 0}}>{t("profileTransfer.notModFile")}</Tag></Tooltip>
         : item.state === "missing"
         ? <Tag color="red" style={{marginInlineEnd: 0}}>{t("profileTransfer.stateMissing")}</Tag>
+        : item.state === "download"
+        ? <Tag color="purple" style={{marginInlineEnd: 0}}>{t("profileTransfer.stateDownload")}</Tag>
         : item.state === "foundElsewhere"
             ? <Tag color="blue" style={{marginInlineEnd: 0}}>{t("profileTransfer.stateElsewhere")}</Tag>
             : <Tag color="green" style={{marginInlineEnd: 0}}>{t("profileTransfer.stateFound")}</Tag>;
@@ -113,8 +115,8 @@ function LocalFileRow({item}: { item: ImportItem }) {
                 <Typography.Text strong>{file.name}</Typography.Text>
                 {file.size > 0 && <Typography.Text type="secondary" style={{fontSize: 12}}>{formatBytes(file.size)}</Typography.Text>}
                 {item.folderPath && <Tag style={{marginInlineEnd: 0}}>{item.folderPath}</Tag>}
-                {item.mod.pakHub &&
-                    <Tooltip title={t("profileTransfer.pakHubTip")}>
+                {item.mod.pakHub && item.state !== "download" &&
+                    <Tooltip title={t(item.site ? "profileTransfer.pakHubTip" : "profileTransfer.pakHubUnknownSite")}>
                         <Tag color="purple" style={{marginInlineEnd: 0}}>Pak Hub</Tag>
                     </Tooltip>}
                 {item.sizeDiffers &&
@@ -127,10 +129,14 @@ function LocalFileRow({item}: { item: ImportItem }) {
                                    copyable={{text: file.path, tooltips: [t("missingLocal.copyPath"), t("missingLocal.copied")]}}>
                     {t("profileTransfer.wasAt", {path: file.path})}
                 </Typography.Text>
-                : item.state === "foundElsewhere" &&
-                <Typography.Text type="secondary" style={{fontFamily: "monospace", fontSize: 12, wordBreak: "break-all"}}>
-                    {t("profileTransfer.foundAt", {path: item.path})}
-                </Typography.Text>}
+                : item.state === "download"
+                    ? <Typography.Text type="secondary" style={{fontSize: 12, wordBreak: "break-all"}}>
+                        {t("profileTransfer.willDownload", {site: item.site?.name ?? "Pak Hub", post: item.mod.pakHub?.slug ?? ""})}
+                    </Typography.Text>
+                    : item.state === "foundElsewhere" &&
+                    <Typography.Text type="secondary" style={{fontFamily: "monospace", fontSize: 12, wordBreak: "break-all"}}>
+                        {t("profileTransfer.foundAt", {path: item.path})}
+                    </Typography.Text>}
         </Flex>
     );
 }
@@ -334,6 +340,7 @@ export function ProfileImportDialog() {
                             {summary.known > 0 && <Tooltip title={t("profileTransfer.countKnownTip")}><Tag color="green">{t("profileTransfer.countKnown", {count: summary.known})}</Tag></Tooltip>}
                             {summary.online > 0 && <Tooltip title={t("profileTransfer.countOnlineTip")}><Tag color="blue">{t("profileTransfer.countOnline", {count: summary.online})}</Tag></Tooltip>}
                             {summary.found > 0 && <Tag color="green">{t("profileTransfer.countFound", {count: summary.found})}</Tag>}
+                            {summary.download > 0 && <Tag color="purple">{t("profileTransfer.countDownload", {count: summary.download})}</Tag>}
                             {summary.missing > 0 && <Tag color="red">{t("profileTransfer.countMissing", {count: summary.missing})}</Tag>}
                             {summary.ignored > 0 && <Tooltip title={t("profileTransfer.notModFileTip")}><Tag>{t("profileTransfer.countIgnored", {count: summary.ignored})}</Tag></Tooltip>}
                         </Flex>
@@ -355,6 +362,8 @@ export function ProfileImportDialog() {
                                 </Flex>
                                 {summary.missing > 0 &&
                                     <Alert type="warning" showIcon message={t("profileTransfer.missingHelp", {count: summary.missing})}/>}
+                                {summary.newSites.length > 0 &&
+                                    <Alert type="info" showIcon message={t("profileTransfer.newSites", {sites: summary.newSites.join(", ")})}/>}
                                 {lookIn.length > 0 &&
                                     <Typography.Text type="secondary" style={{fontSize: 12, wordBreak: "break-all"}}>
                                         {t("profileTransfer.lookedIn", {folders: lookIn.join(", ")})}
@@ -364,7 +373,7 @@ export function ProfileImportDialog() {
                                         {localItems.map((item, i) => <LocalFileRow key={i} item={item}/>)}
                                     </Flex>
                                 </div>
-                                {summary.missing > 0 &&
+                                {summary.missing + summary.download > 0 &&
                                     <Checkbox checked={addMissing} disabled={running} onChange={(e) => setAddMissing(e.target.checked)}>
                                         {t("profileTransfer.addMissing")}
                                     </Checkbox>}
@@ -383,7 +392,7 @@ export function ProfileImportDialog() {
 
                 {result && (
                     <Flex vertical gap={10}>
-                        <Alert type={result.failed.length + result.brokenLinks.length + result.skipped.length ? "warning" : "success"}
+                        <Alert type={result.failed.length + result.brokenLinks.length + result.skipped.length + result.downloadFailed.length ? "warning" : "success"}
                                showIcon
                                message={t("profileTransfer.summary", {
                                    name: result.profileName, added: result.added, linked: result.linked,
@@ -392,6 +401,10 @@ export function ProfileImportDialog() {
                                })}
                                description={result.stopped ? t("profileTransfer.stopped")
                                    : (summary?.online ?? 0) > 0 ? t("profileTransfer.downloadLater") : undefined}/>
+                        <ResultList title={t("profileTransfer.downloaded", {count: result.downloaded.length})}
+                                    items={result.downloaded} type="success"/>
+                        <ResultList title={t("profileTransfer.downloadFailed", {count: result.downloadFailed.length})}
+                                    items={result.downloadFailed.map(f => `${f.item} — ${f.reason}`)} type="danger"/>
                         <ResultList title={t("profileTransfer.missingAdded", {count: result.missingAdded.length})}
                                     items={result.missingAdded} type="warning"/>
                         <ResultList title={t("profileTransfer.skipped", {count: result.skipped.length})}

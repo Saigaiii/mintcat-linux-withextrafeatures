@@ -489,8 +489,9 @@ export const RepositoryUpdates = {
 
     /**
      * Download the given upload into MintCat's data folder and point the mod at it.
+     * `why`: an update, or the mod's file was missing (only changes what the log says)
      */
-    async apply(mod: CompleteModData, link: RepositoryLink, upload: RepositoryFile): Promise<void> {
+    async apply(mod: CompleteModData, link: RepositoryLink, upload: RepositoryFile, why: 'update' | 'missing' = 'update'): Promise<void> {
         const name = safeModFileName(upload.filename);
         if (!name || mod.modId == null) throw new Error("invalid file");
         const dir = await join(await appDataDir(), "repository-mods", link.repoId, link.slug);
@@ -524,7 +525,28 @@ export const RepositoryUpdates = {
 
         const updated = await modsApi.getCompleteModData(mod.modId);
         if (updated) await emitEvent("mod-treeview-update", {modId: mod.modId, data: updated});
-        await logActivity('success', t("repoUpdate.updated", {name: modName(mod), date: new Date(upload.postedAt).toLocaleString()}), target, 'repository');
+        await logActivity('success', why === 'missing'
+            ? t("repoUpdate.downloadedAgain", {name: modName(mod), date: new Date(upload.postedAt).toLocaleString()})
+            : t("repoUpdate.updated", {name: modName(mod), date: new Date(upload.postedAt).toLocaleString()}), target, 'repository');
+    },
+
+    /**
+     * A linked local mod whose file is gone (moved to another computer, deleted): download its
+     * upload from the post again, the one it had when that is still there, else the newest of
+     * that file. Downloads into MintCat's data folder and points the mod at it.
+     */
+    async downloadAgain(mod: CompleteModData): Promise<{ status: 'ok'; newer: boolean } | { status: 'notLinked' | 'gone' }> {
+        const link = await this.getLink(mod);
+        if (!link) return {status: 'notLinked'};
+        const repo = await RepositoryStore.get(link.repoId);
+        if (!repo) throw new Error(t("repo.notFound"));
+        const detail = await RepositoryApi.getMod(repo, link.slug);
+        const uploads = matchingUploads(detail.files, link.filename, link.sizeBytes);
+        if (uploads.length === 0) return {status: 'gone'};
+        const same = uploads.find(u => !!link.postedAt && u.postedAt === link.postedAt)
+            ?? uploads.find(u => !link.postedAt && !!link.sizeBytes && u.sizeBytes === link.sizeBytes);
+        await this.apply(mod, link, same ?? uploads[0], 'missing');
+        return {status: 'ok', newer: !same};
     },
 
     /**
