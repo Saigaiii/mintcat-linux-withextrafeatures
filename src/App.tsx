@@ -28,6 +28,7 @@ import './App.css';
 import {EmptyPage} from "@/pages/EmptyPage.tsx";
 import {ConfigManageDialog} from "@/dialogs/ConfigManageDialog";
 import {MintImportDialog} from "@/dialogs/MintImportDialog";
+import {ProfileImportDialog} from "@/dialogs/ProfileImportDialog";
 import {useFileDrop} from "@/hooks/useFileDrop";
 import {ModDescriptions} from "@/services/ModDescriptions";
 import {DeleteConfirm} from "@/services/DeleteConfirm";
@@ -180,6 +181,7 @@ const AppContent = () => {
             <UpdateDialog/>
             <ConfigManageDialog/>
             <MintImportDialog/>
+            <ProfileImportDialog/>
             <FolderColorDialog/>
             <IconPickerDialog/>
             <SelectGameDialog/>

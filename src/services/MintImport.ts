@@ -140,23 +140,40 @@ export interface MintImportResult {
 
 export type ImportProgress = (done: number, total: number, label: string) => void;
 
-const MAX_RETRIES = 3;
+export const MAX_RETRIES = 3;
 
-function isRateLimited(reason: string): boolean {
+export function isRateLimited(reason: string): boolean {
     return /\b429\b|too many requests|rate limit/i.test(reason) || reason.includes(t("mod.io Too Many Requests"));
 }
 
 /** Stop after this many failures in a row with the same reason (e.g. logged out mid-way) */
-const MAX_SAME_ERRORS = 5;
+export const MAX_SAME_ERRORS = 5;
 
-const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
+export const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms));
 
 /**
  * Files that moved: look for the same file name in the folder the file used to be in
  * (and its subfolders, a few levels deep).
  */
-class FileFinder {
+export class FileFinder {
     private indexes = new Map<string, Promise<Map<string, string[]>>>();
+
+    /** Files named `name` (any letter case) in these folders and their subfolders, a few levels deep */
+    async findIn(roots: string[], name: string): Promise<string[]> {
+        const key = name.toLowerCase();
+        const hits: string[] = [];
+        for (const root of roots) {
+            for (const hit of (await this.index(root)).get(key) ?? []) {
+                if (!hits.includes(hit)) hits.push(hit);
+            }
+        }
+        return hits;
+    }
+
+    /** Forget the folders seen so far (files may have been copied in since) */
+    reset() {
+        this.indexes.clear();
+    }
 
     async find(missingPath: string): Promise<string | undefined> {
         const name = fileNameOf(missingPath).toLowerCase();

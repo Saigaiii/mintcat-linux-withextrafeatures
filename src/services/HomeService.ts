@@ -52,7 +52,18 @@ export class HomeService {
         return this._profileService;
     }
 
+    /** Adds go to this profile instead of the one in use (importing a profile) */
+    private targetProfile?: ProfileData;
+
+    /** A HomeService whose adds go to `profile` (a profile of the game in use) */
+    public static forProfile(profile: ProfileData): HomeService {
+        const service = new HomeService();
+        service.targetProfile = profile;
+        return service;
+    }
+
     private async getActiveProfile(): Promise<ProfileData> {
+        if (this.targetProfile) return this.targetProfile;
         const profileService = await this.getProfileService();
         return profileService.ensureActiveProfile();
     }

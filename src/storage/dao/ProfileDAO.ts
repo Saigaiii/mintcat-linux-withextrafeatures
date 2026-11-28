@@ -204,6 +204,7 @@ export class ProfileDAO {
                 gameId: profileData.gameId,
                 userId: profileData.userId,
                 isActive: profileData.isActive ?? false,
+                description: profileData.description ?? "",
             }).returning();
 
             const newProfile = result.length > 0 ? this.mapToProfileData(result[0]) : null;
@@ -230,6 +231,7 @@ export class ProfileDAO {
             if (profileData.gameId !== undefined) updateData.gameId = profileData.gameId;
             if (profileData.userId !== undefined) updateData.userId = profileData.userId;
             if (profileData.isActive !== undefined) updateData.isActive = profileData.isActive;
+            if (profileData.description !== undefined) updateData.description = profileData.description;
 
             updateData.updatedAt = new Date();
 

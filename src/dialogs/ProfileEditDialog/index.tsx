@@ -1,12 +1,14 @@
 import React from "react";
 import {t} from "i18next";
 import {Button, Card, Flex, Input, List, message, Modal, Tag, Tooltip, Typography} from "antd";
-import {CheckOutlined, CopyOutlined, DeleteOutlined, EditOutlined, PlusCircleOutlined, RollbackOutlined} from "@ant-design/icons";
+import {CheckOutlined, CopyOutlined, DeleteOutlined, EditOutlined, ExportOutlined, ImportOutlined, PlusCircleOutlined, RollbackOutlined} from "@ant-design/icons";
 import {ProfileViewModel} from "@/dialogs/ProfileEditDialog/ProfileViewModel.ts";
 import { IoC } from "@/core/IoC.ts";
 import {MessageBox} from "@/components/MessageBox";
 import {confirmDelete, DeleteConfirm} from "@/services/DeleteConfirm";
 import {ProfileBackups, type ProfileBackup} from "@/services/ProfileCleanup";
+import {exportProfileToFile, openProfileImport} from "@/dialogs/ProfileImportDialog";
+import {listenEvent, type UnlistenFn} from "@/events";
 
 interface ProfileEditDialogStates {
     isModalOpen?: boolean;
@@ -297,8 +299,18 @@ class ProfileEditDialog extends React.Component<any, ProfileEditDialogStates> {
         })
     }
 
+    private unlistenProfileList?: UnlistenFn;
+
     componentDidMount() {
         this.fetchData().then();
+        // a profile imported while this is open
+        listenEvent("profile-list-changed", () => void this.fetchData())
+            .then(fn => (this.unlistenProfileList = fn))
+            .catch(() => undefined);
+    }
+
+    componentWillUnmount() {
+        this.unlistenProfileList?.();
     }
 
     render() {
@@ -383,6 +395,14 @@ class ProfileEditDialog extends React.Component<any, ProfileEditDialogStates> {
                                                       icon={<CopyOutlined/>}
                                               />
                                           </Tooltip>
+                                          <Tooltip title={t("profileTransfer.exportTip")}>
+                                              <Button type={"text"}
+                                                      className="float-right"
+                                                      onClick={() => void exportProfileToFile(item)}
+                                                      aria-label={t("profileTransfer.exportTip")}
+                                                      icon={<ExportOutlined/>}
+                                              />
+                                          </Tooltip>
                                           <Tooltip title={this.state.editingKey === item ? t("profile.renameSaveTip") : t("profile.renameTip")}>
                                           <Button
                                               type={"text"}
@@ -406,6 +426,13 @@ class ProfileEditDialog extends React.Component<any, ProfileEditDialogStates> {
                           }
                     />
                 </Card>
+                <Flex gap={8} align="center" style={{marginTop: 8}}>
+                    <Tooltip title={t("profileTransfer.importTip")}>
+                        <Button size="small" icon={<ImportOutlined/>} onClick={() => void openProfileImport()}>
+                            {t("profileTransfer.importButton")}
+                        </Button>
+                    </Tooltip>
+                </Flex>
                 {(this.state.backups?.length ?? 0) > 0 &&
                     <Card size={"small"} style={{marginTop: 8}}
                           title={<Tooltip title={t("profile.backupsHelp")}>{t("profile.backupsTitle")}</Tooltip>}>

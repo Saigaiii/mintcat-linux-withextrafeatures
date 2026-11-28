@@ -1,6 +1,7 @@
 /**
  * Settings page: "Backups" (to a folder or a cloud account through rclone) and
- * "Mod settings files" (export/import the files mods keep in the game folder).
+ * "Mod settings files" (export/import the files mods keep in the game folder) and
+ * "Mod profiles" (a profile's mod list to a file, e.g. for another computer, and back).
  */
 import React, {useSyncExternalStore} from "react";
 import {
@@ -34,6 +35,10 @@ import {
     RollbackOutlined,
 } from "@ant-design/icons";
 import {t} from "i18next";
+import {exportProfileToFile, openProfileImport} from "@/dialogs/ProfileImportDialog";
+import {IoC} from "@/core/IoC";
+import {ProfileService} from "@/services/ProfileService";
+import {useEventListener} from "@/events";
 import {open, save} from "@tauri-apps/plugin-dialog";
 import {openPath} from "@tauri-apps/plugin-opener";
 import {exists, remove} from "@tauri-apps/plugin-fs";
@@ -688,11 +693,70 @@ export function BackupsCard() {
     );
 }
 
+/** Export a profile's mod list to a file, or import one as a new profile */
+function ProfilesCard() {
+    const [profiles, setProfiles] = React.useState<string[]>([]);
+    const [picked, setPicked] = React.useState<string | undefined>();
+    const [busy, setBusy] = React.useState(false);
+
+    const refresh = React.useCallback(async () => {
+        try {
+            const service = await IoC.get(ProfileService);
+            const list = await service.getProfileList();
+            const active = await service.getActiveProfileName().catch(() => undefined);
+            setProfiles(list);
+            setPicked(prev => (prev && list.includes(prev) ? prev : active && list.includes(active) ? active : list[0]));
+        } catch (e) {
+            console.warn('[settings] profiles not read', e);
+        }
+    }, []);
+
+    React.useEffect(() => {
+        void refresh();
+    }, [refresh]);
+    useEventListener('profile-list-changed', () => void refresh());
+    useEventListener('active-game-change', () => void refresh());
+
+    return (
+        <Card title={t("profileTransfer.cardTitle")} style={{marginBottom: "10px"}}>
+            <Typography.Paragraph type="secondary" style={{marginTop: 0}}>
+                {t("profileTransfer.cardHelp")}
+            </Typography.Paragraph>
+            <Form {...SettingLayout}>
+                <Form.Item label={t("profileTransfer.cardProfile")}>
+                    <Space.Compact style={{width: "100%"}}>
+                        <Select value={picked} style={{flex: 1}} onChange={setPicked}
+                                options={profiles.map(p => ({value: p, label: p}))}/>
+                        <Button icon={<ExportOutlined/>} disabled={!picked || busy} loading={busy}
+                                onClick={async () => {
+                                    if (!picked) return;
+                                    setBusy(true);
+                                    try {
+                                        await exportProfileToFile(picked);
+                                    } finally {
+                                        setBusy(false);
+                                    }
+                                }}>
+                            {t("modSettings.export")}
+                        </Button>
+                    </Space.Compact>
+                </Form.Item>
+                <Form.Item label={" "} colon={false}>
+                    <Button icon={<ImportOutlined/>} onClick={() => void openProfileImport()}>
+                        {t("profileTransfer.importButton")}
+                    </Button>
+                </Form.Item>
+            </Form>
+        </Card>
+    );
+}
+
 export function BackupSettings() {
     return (
         <>
             <BackupsCard/>
             <ModSettingsCard/>
+            <ProfilesCard/>
         </>
     );
 }

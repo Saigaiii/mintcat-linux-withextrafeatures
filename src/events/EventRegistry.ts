@@ -57,6 +57,15 @@ export interface EventPayloads {
   /** Open "Import from mint" (optionally with a mod_data.json already picked or dropped) */
   'mint-import-open': { path?: string; text?: string };
 
+  /** Open "Import profile" (optionally with an exported profile already picked or dropped) */
+  'profile-import-open': { path?: string; text?: string };
+
+  /** Profiles were added outside the profile list (e.g. imported): lists of profiles refresh */
+  'profile-list-changed': void;
+
+  /** Make this profile the one in use (e.g. "Switch to it" after importing it) */
+  'profile-switch-request': { name: string };
+
   /** 标题栏头像加载 */
   'title-bar-load-avatar': void;
 

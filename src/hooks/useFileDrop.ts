@@ -2,7 +2,8 @@
  * Files dropped on the main window. The main window leaves drag-and-drop to the webview (so the
  * mod list can be reordered by dragging), which means a dropped file used to replace the whole
  * app with the file's contents. Now:
- *  - a .json file (mint's mod_data.json) opens "Import from mint" with it,
+ *  - a .json file opens "Import profile" when it is a profile exported from MINTCAT, else
+ *    "Import from mint" (mint's mod_data.json) with it,
  *  - .pak/.zip files open Add Mod → Local with them,
  *  - dropped web links (e.g. a mod.io page dragged from the browser) open Add Mod → Online,
  *  - anything else is ignored with a short hint.
@@ -12,7 +13,10 @@
 import React from "react";
 import {t} from "i18next";
 import {message} from "antd";
+import {readTextFile} from "@tauri-apps/plugin-fs";
 import {openMintImport} from "@/dialogs/MintImportDialog";
+import {openProfileImport} from "@/dialogs/ProfileImportDialog";
+import {looksLikePortableProfile, PROFILE_FILE_SUFFIX} from "@/services/ProfileTransfer";
 import {openWindow} from "@/dialogs/AddModDialog/open.ts";
 import {AddModType} from "@/dialogs/AddModDialog/index.tsx";
 
@@ -66,6 +70,24 @@ function droppedPaths(uris: string[]): string[] {
         .filter(Boolean);
 }
 
+/** A dropped .json: an exported MINTCAT profile, or mint's mod list */
+async function openJson(path: string, text?: string) {
+    if (text == null && path.toLowerCase().endsWith(PROFILE_FILE_SUFFIX)) {
+        await openProfileImport({path});
+        return;
+    }
+    let content = text;
+    if (content == null) {
+        try {
+            content = await readTextFile(path);
+        } catch {
+            content = undefined;
+        }
+    }
+    if (content != null && looksLikePortableProfile(content)) await openProfileImport({path, text: content});
+    else await openMintImport(content != null ? {path, text: content} : {path});
+}
+
 export function useFileDrop() {
     React.useEffect(() => {
         const allow = (e: DragEvent) => {
@@ -87,13 +109,13 @@ export function useFileDrop() {
             if (json) {
                 const path = paths.find(p => p.endsWith("/" + json.name)) ?? json.name;
                 json.text()
-                    .then(text => openMintImport({path, text}))
+                    .then(text => openJson(path, text))
                     .catch(err => message.error(t("mintImport.readFailed", {reason: String(err)})));
                 return;
             }
             const jsonPath = paths.find(p => /\.json$/i.test(p));
             if (jsonPath) {
-                openMintImport({path: jsonPath}).catch(console.error);
+                openJson(jsonPath).catch(console.error);
                 return;
             }
 

@@ -36,7 +36,7 @@ import {TreeViewModel} from "./TreeViewModel.ts";
 import {ProfileViewModel} from "@/dialogs/ProfileEditDialog/ProfileViewModel.ts";
 import {CountLabel} from "./CountLabel.tsx";
 import {BasePage} from "../IBasePage.ts";
-import {emitEvent, listenEvent, type UnlistenFn} from "@/events";
+import {emitEvent, emitVoidEvent, listenEvent, type UnlistenFn} from "@/events";
 import {AddModType} from "@/dialogs/AddModDialog";
 import {SearchBox} from "@/pages/HomePage/SearchBox.tsx";
 import {filterStoresStamp} from "@/services/ModFilterProbe";
@@ -77,6 +77,8 @@ import { UpdateReviewDialog } from "@/dialogs/UpdateReviewDialog";
 import { defaultSaveLocation } from "@/utils/SaveLocation";
 import type { UpdateReview } from "@/services/RepositoryUpdates";
 import { openMintImport } from "@/dialogs/MintImportDialog";
+import { MissingLocalModsDialog } from "@/dialogs/MissingLocalModsDialog";
+import { findMissingLocalMods, removeMissingLocalMods, type MissingLocalMod } from "@/services/MissingLocalMods";
 import { ModDescriptions } from "@/services/ModDescriptions";
 import { ConflictService } from "@/services/ConflictService";
 import { openConflictReport } from "@/components/ConflictDetails";
@@ -97,6 +99,8 @@ type DeployState = "deployed" | "pending" | "uninstalled" | "notDeployed" | "mis
 
 interface ModListPageState {
     profileOptions?: SelectProps['options'];
+    /** "Clear missing local mods" shows these first (null: closed) */
+    missingLocalMods?: MissingLocalMod[] | null;
     treeData?: TreeProps['treeData'];
     contextMenus?: MenuProps['items'];
     isMultiSelect?: boolean;
@@ -168,6 +172,8 @@ export class HomePage extends BasePage<any, ModListPageState> {
     private unlistenModsInstalled?: UnlistenFn;
     private unlistenBatchDownloadComplete?: UnlistenFn;
     private unlistenModsAdded?: UnlistenFn;
+    private unlistenProfileList?: UnlistenFn;
+    private unlistenProfileSwitch?: UnlistenFn;
 
     public constructor(props: any) {
         super(props);
@@ -745,27 +751,41 @@ export class HomePage extends BasePage<any, ModListPageState> {
         await StatusBar.success(t("updateCheck.found", {count: newer.length, pakHub: pakHubUpdates}));
     }
 
+    /**
+     * "Clear missing local mods": check the drive now and show which local mods have no file
+     * before removing anything (cancel, locate a file, or keep some in the list)
+     */
     @autoBind
     private async onMenuBarCleanMissingLocalModsClick() {
-        const confirm = await MessageBox.confirm({
-            title: t("Clean Missing Local Mods"),
-            content: t("dialog.confirmCleanMissingLocalMods"),
-        });
-
-        if (!confirm) {
+        const hide = message.loading(t("missingLocal.checking"), 0);
+        let missing: MissingLocalMod[];
+        try {
+            missing = await findMissingLocalMods();
+        } catch (e) {
+            console.error('[HomePage] missing local mods not checked', e);
+            message.error(t("missingLocal.checkFailed"));
+            return;
+        } finally {
+            hide();
+        }
+        if (missing.length === 0) {
+            message.info(t("clean.noMissingLocalModsFound"));
             return;
         }
+        this.setState({missingLocalMods: missing});
+    }
 
-        const vm = await IoC.get(HomeViewModel);
-        const cleanedCount = await vm.cleanMissingLocalMods();
-        
-        if (cleanedCount > 0) {
+    @autoBind
+    private async clearMissingLocalMods(mods: MissingLocalMod[]): Promise<number> {
+        const removed = await removeMissingLocalMods(mods);
+        if (removed.length > 0) {
             await this.updateTreeView();
             await this.updateCountLabel();
-            message.success(`${t("Clean Complete")}: ${cleanedCount} ${t("mods removed")}`);
+            message.success(t("missingLocal.done", {count: removed.length}));
         } else {
-            message.info(t("clean.noMissingLocalModsFound"));
+            message.info(t("missingLocal.noneLeft"));
         }
+        return removed.length;
     }
 
     @autoBind
@@ -2119,6 +2139,19 @@ export class HomePage extends BasePage<any, ModListPageState> {
             await this.updateCountLabel();
         });
 
+        // Profiles imported (or otherwise added outside the profile editor)
+        this.unlistenProfileList = await listenEvent("profile-list-changed", async () => {
+            await this.updateProfileSelect();
+        });
+        this.unlistenProfileSwitch = await listenEvent("profile-switch-request", async ({name}) => {
+            await this.updateProfileSelect();
+            if (name && name !== this.state.defaultProfile) {
+                await this.onSelectChange(name);
+                // the profile editor's "in use" mark follows
+                await emitVoidEvent("profile-list-changed");
+            }
+        });
+
         // 监听游戏切换事件，切换时更新 TreeView 和 Profile 列表
         this.unlistenActiveGameChange = await listenEvent("active-game-change", async () => {
             // 清除 mod 相关缓存，确保新 profile 使用自己的状态
@@ -2209,6 +2242,8 @@ export class HomePage extends BasePage<any, ModListPageState> {
         if (this.unlistenModsAdded) {
             this.unlistenModsAdded();
         }
+        this.unlistenProfileList?.();
+        this.unlistenProfileSwitch?.();
     }
 
     render() {
@@ -2228,6 +2263,11 @@ export class HomePage extends BasePage<any, ModListPageState> {
                 )}
                 <ProfileEditDialog ref={this.profileEditDialogRef}/>
                 <InputDialog ref={this.inputDialogRef}/>
+                <MissingLocalModsDialog mods={this.state.missingLocalMods ?? null}
+                                        onClose={() => this.setState({missingLocalMods: null})}
+                                        onRescan={findMissingLocalMods}
+                                        onLocate={(modId) => this.relocateLocalMod(modId)}
+                                        onClear={this.clearMissingLocalMods}/>
                 <Spin spinning={this.state.loading}
                       delay={500}
                       size={"large"}

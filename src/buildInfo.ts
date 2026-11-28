@@ -15,4 +15,6 @@ export const BuildInfo = {
     customVersion: build ? `v${packageJson.version} · build ${build}` : undefined,
     /** Window title for custom builds, e.g. "MINTCAT Linux+" */
     windowTitle: edition ? `MINTCAT ${edition}` : undefined,
+    /** Name and version, e.g. "MINTCAT Linux+ v0.6.0 · build 4" (written into exported files) */
+    label: `MINTCAT${edition ? ` ${edition}` : ""} ${build ? `v${packageJson.version} · build ${build}` : `v${packageJson.version}`}`,
 };
