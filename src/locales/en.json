@@ -1829,5 +1829,15 @@
     "profileTransfer.skipped_other": "Left out, files not found ({{count}})",
     "profileTransfer.brokenLinks": "Links with no mod ({{count}}) — renamed or removed",
     "profileTransfer.switchTo": "Switch to “{{name}}”",
-    "profileTransfer.importNone": "Import"
+    "profileTransfer.importNone": "Import",
+    "profileTransfer.notSaved": "Couldn't save it to the list",
+    "profileTransfer.notModFile": "Not a mod file",
+    "profileTransfer.notModFileTip": "Only .pak and .zip files are taken as local mods, so this entry is left out",
+    "profileTransfer.countIgnored_one": "{{count}} entry left out",
+    "profileTransfer.countIgnored_other": "{{count}} entries left out",
+    "missingLocal.allBack": "All their files are there again",
+    "missingLocal.clearFailed": "Couldn't remove them: {{reason}}",
+    "profileTransfer.pakHubTip": "Came from Pak Hub: its Pak Hub link comes along, so its update check keeps working. On the other computer its file is in MINTCAT's data folder (the path shown).",
+    "profileTransfer.ignored_one": "Left out, not a .pak/.zip file ({{count}})",
+    "profileTransfer.ignored_other": "Left out, not .pak/.zip files ({{count}})"
 }

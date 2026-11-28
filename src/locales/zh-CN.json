@@ -1826,5 +1826,15 @@
 	"profileTransfer.skipped_other": "已略过，未找到文件（{{count}}）",
 	"profileTransfer.brokenLinks": "没有模组的链接（{{count}}）— 已改名或删除",
 	"profileTransfer.switchTo": "切换到“{{name}}”",
-	"profileTransfer.importNone": "导入"
+	"profileTransfer.importNone": "导入",
+	"profileTransfer.notSaved": "无法保存到列表",
+	"profileTransfer.notModFile": "不是模组文件",
+	"profileTransfer.notModFileTip": "只有 .pak 和 .zip 文件会作为本地模组，因此略过此条目",
+	"profileTransfer.countIgnored_one": "略过 {{count}} 个条目",
+	"profileTransfer.countIgnored_other": "略过 {{count}} 个条目",
+	"missingLocal.allBack": "它们的文件都已恢复",
+	"missingLocal.clearFailed": "无法移除：{{reason}}",
+	"profileTransfer.pakHubTip": "来自 Pak Hub：其 Pak Hub 链接会一并导入，更新检查继续有效。在另一台电脑上，它的文件位于 MINTCAT 的数据文件夹中（即所示路径）。",
+	"profileTransfer.ignored_one": "已略过，不是 .pak/.zip 文件（{{count}}）",
+	"profileTransfer.ignored_other": "已略过，不是 .pak/.zip 文件（{{count}}）"
 }

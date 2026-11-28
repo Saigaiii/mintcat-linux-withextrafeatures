@@ -318,6 +318,21 @@ export class ModioApi {
     }
 
     /**
+     * Mod infos for these name ids (the part after /m/ in a mod's link), 50 per request. Errors
+     * go to the caller without a toast (importing a profile looks its mods up this way).
+     */
+    public static async getModInfoByNameListQuiet(nameIds: string[]): Promise<ModInfo[]> {
+        const list = [...new Set(nameIds.filter(Boolean))];
+        const results: ModInfo[] = [];
+        for (let i = 0; i < list.length; i += 50) {
+            const batch = list.slice(i, i + 50);
+            const data = await ModioApi.getRequest(`/games/${MODIO_GAME_ID}/mods?name_id-in=${encodeURIComponent(batch.join(","))}&_limit=100`);
+            results.push(...((data?.data ?? []) as ModInfo[]));
+        }
+        return results;
+    }
+
+    /**
      * Mod infos for these mod.io ids, 100 per request. Errors go to the caller without a toast
      * (used for background work such as hover descriptions).
      */

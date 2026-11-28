@@ -5,7 +5,7 @@
  */
 import {useEffect, useState} from "react";
 import {t} from "i18next";
-import {Alert, Button, Checkbox, Flex, Modal, Tag, Tooltip, Typography} from "antd";
+import {Alert, Button, Checkbox, Flex, message, Modal, Tag, Tooltip, Typography} from "antd";
 import {FileSearchOutlined, ReloadOutlined} from "@ant-design/icons";
 import type {MissingLocalMod} from "@/services/MissingLocalMods";
 import {formatBytes} from "@/services/Downloads";
@@ -40,7 +40,13 @@ export function MissingLocalModsDialog({mods, onClose, onRescan, onLocate, onCle
             const next = await onRescan();
             setList(next);
             setKeep(prev => new Set([...prev].filter(id => next.some(m => m.modId === id))));
-            if (next.length === 0) onClose();
+            if (next.length === 0) {
+                message.success(t("missingLocal.allBack"));
+                onClose();
+            }
+        } catch (e) {
+            console.error('[MissingLocalMods] check failed', e);
+            message.error(t("missingLocal.checkFailed"));
         } finally {
             setBusy("");
         }
@@ -61,10 +67,13 @@ export function MissingLocalModsDialog({mods, onClose, onRescan, onLocate, onCle
         setBusy("clear");
         try {
             await onClear(picked);
+            onClose();
+        } catch (e) {
+            console.error('[MissingLocalMods] not removed', e);
+            message.error(t("missingLocal.clearFailed", {reason: e instanceof Error ? e.message : String(e)}));
         } finally {
             setBusy("");
         }
-        onClose();
     };
 
     const toggle = (modId: number, remove: boolean) => {

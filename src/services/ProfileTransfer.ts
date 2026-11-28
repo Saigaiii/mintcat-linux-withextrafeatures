@@ -24,6 +24,8 @@ import {FileFinder, isRateLimited, MAX_RETRIES, MAX_SAME_ERRORS, sleep, type Imp
 import {ModSourceType} from "@/models/mod/types";
 import type {ProfileData, ProfileFolderData} from "@/storage/dao/ProfileDAO";
 import type {CompleteModData} from "@/storage/dao/ModDAO";
+import type {ModInfo} from "@/apis/modio/ModInfo";
+import {RepositoryUpdates, type RepositoryLink} from "@/services/RepositoryUpdates";
 
 export const PROFILE_FILE_FORMAT = "mintcat-profile";
 export const PROFILE_FILE_VERSION = 1;
@@ -62,8 +64,12 @@ export interface PortableMod {
     originalName: string;
     /** The Nexus file picked when the mod has several */
     nexusFile?: NexusFileChoiceRecord;
+    /** mod.io's id of the mod (found by it when its link changed) */
+    platformId?: number;
     /** Local mods */
     file?: PortableFile;
+    /** Local mods from Pak Hub: the post it came from (for its update check) */
+    pakHub?: RepositoryLink;
 }
 
 export interface PortableProfile {
@@ -83,6 +89,11 @@ export interface PortableProfile {
 
 export function isLocalSource(source: string): boolean {
     return source === ModSourceType.Local;
+}
+
+/** What MINTCAT takes as a local mod (as in Add Mod → Local) */
+export function isModFileName(name: string): boolean {
+    return /\.(pak|zip)$/i.test(name.trim());
 }
 
 /** Folders parents first, each level in list order */
@@ -183,6 +194,10 @@ export async function buildPortableProfile(profileId: number, app: string): Prom
             const path = localModPath(mod);
             item.url = path;
             item.file = {name: fileNameOf(path), size: await fileSize(path, mod.download?.fileSize ?? 0), path};
+            const link = await RepositoryUpdates.getLink(mod).catch(() => undefined);
+            if (link) item.pakHub = {...link};
+        } else if (mod.sourceType === ModSourceType.Modio && mod.platformId > 0) {
+            item.platformId = mod.platformId;
         } else if (mod.sourceType === ModSourceType.Nexusmods) {
             const parsed = NexusModsApi.parseModLinks(mod.url || "");
             const choice = parsed ? await NexusFileChoice.get(parsed.domain, parsed.modId) : undefined;
@@ -248,10 +263,20 @@ export function parsePortableProfile(text: string): PortableProfile {
                 name: str(m.name, 300),
                 originalName: str(m.originalName, 300),
             };
+            if (Number(m.platformId) > 0) mod.platformId = Number(m.platformId);
             if (m.nexusFile && Number(m.nexusFile.fileId) > 0) {
                 mod.nexusFile = {fileId: Number(m.nexusFile.fileId), groupId: Number(m.nexusFile.groupId) || 0, name: str(m.nexusFile.name, 300)};
             }
             if (isLocalSource(mod.source)) {
+                const hub = m.pakHub;
+                if (hub && typeof hub.repoId === "string" && typeof hub.slug === "string" && typeof hub.filename === "string" && hub.repoId) {
+                    mod.pakHub = {
+                        repoId: str(hub.repoId, 200), slug: str(hub.slug, 300), filename: str(hub.filename, 300),
+                        ...(typeof hub.postedAt === "string" ? {postedAt: str(hub.postedAt, 64)} : {}),
+                        ...(Number(hub.sizeBytes) > 0 ? {sizeBytes: Number(hub.sizeBytes)} : {}),
+                        via: "added",
+                    };
+                }
                 const path = str(m.file?.path) || mod.url;
                 mod.file = {name: str(m.file?.name, 300) || fileNameOf(path), size: Math.max(0, num(m.file?.size)), path};
                 mod.url = path;
@@ -315,6 +340,8 @@ export interface ImportItem {
     modId?: number;
     /** The file found is not the size of the exported one (maybe another version) */
     sizeDiffers?: boolean;
+    /** Not a .pak/.zip: never looked for or added (a profile file can't make MINTCAT use other files) */
+    notModFile?: boolean;
     folderPath: string;
 }
 
@@ -353,31 +380,53 @@ async function isThere(path: string): Promise<boolean> {
     }
 }
 
-/**
- * This computer's local mods: which record uses which file (a local mod updated through Pak Hub
- * uses another file than the one it was added with), and the folders they are in (where copied
- * files are likely put)
- */
-async function localModsHere(): Promise<{ byFile: Map<string, number>; folders: string[] }> {
+/** This computer's mods, read once: by link, mod.io mods by name id and id, local mods by file */
+interface ModsHere {
+    byUrl: Map<string, number>;
+    modioByName: Map<string, number>;
+    modioById: Map<number, number>;
+    /** a local mod updated through Pak Hub uses another file than the one it was added with */
+    localByFile: Map<string, number>;
+    /** Folders of the local mods (where copied files are likely put) */
+    localFolders: string[];
+}
+
+async function modsHere(): Promise<ModsHere> {
     const modsApi = await StorageAPI.getMods();
-    const byFile = new Map<string, number>();
-    const byUrl = new Map<string, number>();
+    const here: ModsHere = {byUrl: new Map(), modioByName: new Map(), modioById: new Map(), localByFile: new Map(), localFolders: []};
+    const localByUrl = new Map<string, number>();
     const dirs = new Set<string>();
     for (const mod of await modsApi.getAllCompleteModData()) {
-        if (mod.sourceType !== ModSourceType.Local || mod.modId == null) continue;
+        if (mod.modId == null) continue;
+        if (mod.url && !here.byUrl.has(mod.url)) here.byUrl.set(mod.url, mod.modId);
+        if (mod.sourceType === ModSourceType.Modio) {
+            if (mod.nameId && !here.modioByName.has(mod.nameId)) here.modioByName.set(mod.nameId, mod.modId);
+            if (mod.platformId > 0 && !here.modioById.has(mod.platformId)) here.modioById.set(mod.platformId, mod.modId);
+        }
+        if (mod.sourceType !== ModSourceType.Local) continue;
         const path = localModPath(mod);
-        if (path && !byFile.has(path)) byFile.set(path, mod.modId);
-        if (mod.url && !byUrl.has(mod.url)) byUrl.set(mod.url, mod.modId);
+        if (path && !here.localByFile.has(path)) here.localByFile.set(path, mod.modId);
+        if (mod.url && !localByUrl.has(mod.url)) localByUrl.set(mod.url, mod.modId);
         const dir = parentDir(path);
         if (dir) dirs.add(dir);
     }
-    for (const [url, id] of byUrl) if (!byFile.has(url)) byFile.set(url, id);
-    const folders: string[] = [];
-    for (const dir of dirs) if (await isThere(dir)) folders.push(dir);
-    return {byFile, folders: folders.slice(0, 20)};
+    for (const [url, id] of localByUrl) if (!here.localByFile.has(url)) here.localByFile.set(url, id);
+    for (const dir of dirs) if (await isThere(dir)) here.localFolders.push(dir);
+    here.localFolders = here.localFolders.slice(0, 20);
+    return here;
 }
 
 /** This computer's record for an online mod, if any */
+function knownOnline(mod: PortableMod, here: ModsHere): number | undefined {
+    const byUrl = mod.url ? here.byUrl.get(mod.url) : undefined;
+    if (byUrl != null) return byUrl;
+    const nameId = ModioApi.parseModLinks(mod.url);
+    if (nameId && here.modioByName.has(nameId)) return here.modioByName.get(nameId);
+    if (mod.source === ModSourceType.Modio && mod.platformId && here.modioById.has(mod.platformId)) return here.modioById.get(mod.platformId);
+    return undefined;
+}
+
+/** The same, from the database (it changes while importing) */
 async function knownOnlineMod(mod: PortableMod): Promise<number | undefined> {
     const modsApi = await StorageAPI.getMods();
     const byUrl = mod.url ? await modsApi.getModByUrl(mod.url) : null;
@@ -399,18 +448,22 @@ export async function planProfileImport(data: PortableProfile, lookIn: string[] 
     const otherGame = data.game.name && game?.name && data.game.name !== game.name
         ? (data.game.displayName || data.game.name) : undefined;
     const paths = folderPaths(data.folders);
-    const here = await localModsHere().catch(() => ({byFile: new Map<string, number>(), folders: [] as string[]}));
-    const roots = [...new Set([...lookIn, ...here.folders])];
+    const here = await modsHere();
+    const roots = [...new Set([...lookIn, ...here.localFolders])];
 
     const items: ImportItem[] = [];
     for (const mod of modsInListOrder(data.mods, data.folders)) {
         const folderPath = mod.folder != null ? paths.get(mod.folder) ?? "" : "";
         if (!isLocalSource(mod.source)) {
-            const modId = await knownOnlineMod(mod);
+            const modId = knownOnline(mod, here);
             items.push({mod, state: modId != null ? "known" : "online", modId, folderPath});
             continue;
         }
         const file = mod.file ?? {name: fileNameOf(mod.url), size: 0, path: mod.url};
+        if (!isModFileName(file.name) || !isModFileName(file.path)) {
+            items.push({mod, state: "missing", notModFile: true, folderPath});
+            continue;
+        }
         let path: string | undefined;
         let state: ImportItemState = "missing";
         let sizeDiffers = false;
@@ -430,20 +483,22 @@ export async function planProfileImport(data: PortableProfile, lookIn: string[] 
                 sizeDiffers = picked.sizeDiffers;
             }
         }
-        items.push({mod, state, path, sizeDiffers, modId: path ? here.byFile.get(path) : undefined, folderPath});
+        items.push({mod, state, path, sizeDiffers, modId: path ? here.localByFile.get(path) : undefined, folderPath});
     }
     return {data, items, otherGame};
 }
 
 /** Counts for the preview */
 export function summarizePlan(plan: ImportPlan) {
-    const count = (s: ImportItemState) => plan.items.filter(i => i.state === s).length;
+    const count = (s: ImportItemState) => plan.items.filter(i => i.state === s && !i.notModFile).length;
     return {
         total: plan.items.length,
         known: count("known"),
         online: count("online"),
         found: count("found") + count("foundElsewhere"),
         missing: count("missing"),
+        /** Entries that aren't .pak/.zip files: left out */
+        ignored: plan.items.filter(i => i.notModFile).length,
         sizeDiffers: plan.items.filter(i => i.sizeDiffers).length,
     };
 }
@@ -468,6 +523,8 @@ export interface ProfileImportResult {
     missingAdded: string[];
     /** Local mods left out: file not found */
     skipped: string[];
+    /** Entries left out: not .pak/.zip files */
+    ignored: string[];
     brokenLinks: string[];
     failed: { item: string; reason: string }[];
     stopped: boolean;
@@ -477,18 +534,64 @@ export interface ProfileImportResult {
 export interface ImportAdders {
     addFromUrl(profile: ProfileData, url: string, folderId: number): Promise<{ status: string; error?: string; mod?: CompleteModData }>;
     addFromPath(profile: ProfileData, path: string, folderId: number): Promise<{ status: string }>;
-    /** Throws when mod.io can't be used now (login, network) */
-    checkModio(url: string): Promise<void>;
+    /** mod.io's infos for these mods (by link name, else by id); throws when mod.io can't be used now */
+    lookupModio(nameIds: string[], ids: number[]): Promise<ModInfo[]>;
+    /** Save a mod.io mod (looked up) into the profile; its id here */
+    addModio(profile: ProfileData, info: ModInfo, folderId: number): Promise<number | undefined>;
+    /** Remember the Pak Hub post a local mod came from (when it has no link here yet) */
+    linkPakHub(modId: number, link: RepositoryLink): Promise<void>;
 }
 
 export const defaultAdders: ImportAdders = {
     addFromUrl: (profile, url, folderId) => HomeService.forProfile(profile).addModFromUrl(url, folderId),
     addFromPath: (profile, path, folderId) => HomeService.forProfile(profile).addModFromPath(path, folderId),
-    async checkModio(url) {
-        const probe = await ModioApi.lookupModLink(url);
-        if (probe.status === "error") throw new Error(t("mintImport.modioUnavailable", {reason: probe.message}));
+    async lookupModio(nameIds, ids) {
+        const found = await ModioApi.getModInfoByNameListQuiet(nameIds);
+        const seen = new Set(found.map(i => i.id));
+        const rest = ids.filter(id => !seen.has(id));
+        return rest.length > 0 ? [...found, ...await ModioApi.getModInfoByIdListQuiet(rest)] : found;
+    },
+    async addModio(profile, info, folderId) {
+        return (await ModService.addModFromModio(info, profile.id!, folderId)).modId ?? undefined;
+    },
+    async linkPakHub(modId, link) {
+        // a link made on this computer stays
+        if (!(await RepositoryUpdates.getLink({modId} as CompleteModData))) await RepositoryUpdates.setLink(modId, link);
     },
 };
+
+/**
+ * mod.io's infos for the mod.io mods this computer doesn't have, by their link name: a few
+ * requests for the whole profile instead of one or two per mod. Waits and tries again when
+ * mod.io says to slow down; throws when it can't be used (offline, login).
+ */
+async function lookUpModioMods(items: ImportItem[], adders: ImportAdders, onWait: () => void): Promise<Map<string, ModInfo>> {
+    const wanted = items.filter(i => i.state === "online")
+        .map(i => ({nameId: ModioApi.parseModLinks(i.mod.url), id: i.mod.platformId}))
+        .filter((w): w is { nameId: string; id: number | undefined } => !!w.nameId);
+    const byName = new Map<string, ModInfo>();
+    if (wanted.length === 0) return byName;
+    for (let attempt = 0; ; attempt++) {
+        try {
+            const infos = await adders.lookupModio(wanted.map(w => w.nameId), wanted.map(w => w.id ?? 0).filter(id => id > 0));
+            const byId = new Map(infos.map(i => [i.id, i]));
+            for (const info of infos) if (info.name_id) byName.set(info.name_id, info);
+            // a mod whose link changed: found by its id, kept under the link the file has
+            for (const w of wanted) {
+                if (!byName.has(w.nameId) && w.id && byId.has(w.id)) byName.set(w.nameId, byId.get(w.id)!);
+            }
+            return byName;
+        } catch (e) {
+            const reason = e instanceof Error ? e.message : String(e);
+            if (isRateLimited(reason) && attempt < MAX_RETRIES) {
+                onWait();
+                await sleep(20000 * (attempt + 1));
+                continue;
+            }
+            throw new Error(t("mintImport.modioUnavailable", {reason}));
+        }
+    }
+}
 
 /** This computer's mod for an online link after adding it */
 async function addedOnlineMod(mod: PortableMod, result: { mod?: CompleteModData }): Promise<number | undefined> {
@@ -509,7 +612,7 @@ export async function runProfileImport(
 ): Promise<ProfileImportResult> {
     const name = options.name.trim();
     const result: ProfileImportResult = {
-        profileName: name, added: 0, linked: 0, missingAdded: [], skipped: [], brokenLinks: [], failed: [], stopped: false,
+        profileName: name, added: 0, linked: 0, missingAdded: [], skipped: [], ignored: [], brokenLinks: [], failed: [], stopped: false,
     };
     if (plan.otherGame) throw new Error(t("profileTransfer.otherGame", {game: plan.otherGame}));
     if (!name) throw new Error(t("profile.nameEmpty"));
@@ -521,8 +624,8 @@ export async function runProfileImport(
     if (await profiles.getProfileByName(name, active.gameId, active.userId)) throw new Error(t("Profile Already Exists"));
 
     // mod.io answers (login, network) before anything is made
-    const firstModio = plan.items.find(i => i.state === "online" && ModioApi.parseModLinks(i.mod.url));
-    if (firstModio) await adders.checkModio(firstModio.mod.url);
+    const total = plan.items.length;
+    const modioInfo = await lookUpModioMods(plan.items, adders, () => onProgress(0, total, t("mintImport.waiting")));
 
     const profile = await profiles.createProfile({
         name, displayName: name, gameId: active.gameId, userId: active.userId, isActive: false,
@@ -546,20 +649,18 @@ export async function runProfileImport(
         });
         if (made?.id) folderIds.set(folder.id, made.id);
     }
+    // Mods outside any folder (or in one that couldn't be made) go into the first folder
     let fallbackFolder = [...folderIds.values()][0];
-    const folderFor = async (mod: PortableMod): Promise<number> => {
-        const mapped = mod.folder != null ? folderIds.get(mod.folder) : undefined;
-        if (mapped != null) return mapped;
-        if (fallbackFolder == null) {
-            const made = await profiles.createFolder({
-                profileId: profile.id!, parentFolderId: undefined, name: t("profileTransfer.defaultFolder"),
-                folderType: "custom", sortOrder: 0, isExpanded: true,
-            });
-            if (!made?.id) throw new Error(t("error.createProfile"));
-            fallbackFolder = made.id;
-        }
-        return fallbackFolder;
-    };
+    if (fallbackFolder == null) {
+        const made = await profiles.createFolder({
+            profileId: profile.id, parentFolderId: undefined, name: t("profileTransfer.defaultFolder") || "Mods",
+            folderType: "custom", sortOrder: 0, isExpanded: true,
+        });
+        if (!made?.id) throw new Error(t("error.createProfile"));
+        fallbackFolder = made.id;
+    }
+    const folderFor = (mod: PortableMod): number =>
+        (mod.folder != null ? folderIds.get(mod.folder) : undefined) ?? fallbackFolder;
 
     /** Give the mod its place, folder and on/off state from the file */
     const place = async (modId: number, mod: PortableMod, folderId: number) => {
@@ -579,6 +680,30 @@ export async function runProfileImport(
         }
     };
 
+    /** The Pak Hub post a local mod came from, when this computer has no link for it */
+    const keepPakHub = async (modId: number, mod: PortableMod) => {
+        if (mod.pakHub) await adders.linkPakHub(modId, mod.pakHub).catch(e => console.warn('[ProfileTransfer] Pak Hub link not kept', e));
+    };
+
+    // Mods this computer has: into the profile together, before the rest (a mod added later
+    // as another's requirement then finds itself in place already)
+    const handled = new Set<ImportItem>();
+    const reuse = plan.items.filter(i => i.modId != null && (i.state === "known" || ((i.state === "found" || i.state === "foundElsewhere") && i.path)));
+    const stillHere = new Set((await modsApi.getBatchCompleteModDataOptimized(reuse.map(i => i.modId!)))
+        .map((m: CompleteModData) => m.modId));
+    const rows: Parameters<typeof profiles.addModsToProfile>[0] = [];
+    for (const item of reuse) {
+        if (!stillHere.has(item.modId!)) continue;
+        rows.push({
+            profileId: profile.id, modId: item.modId!, parentFolderId: folderFor(item.mod),
+            sortOrder: item.mod.order, isEnabled: item.mod.enabled, usedVersion: "",
+        });
+        handled.add(item);
+    }
+    await profiles.addModsToProfile(rows);
+    result.linked += handled.size;
+    for (const item of handled) if (item.mod.pakHub) await keepPakHub(item.modId!, item.mod);
+
     let lastError = "";
     let sameErrors = 0;
     const noteError = (reason: string): boolean => {
@@ -587,23 +712,43 @@ export async function runProfileImport(
         return sameErrors >= MAX_SAME_ERRORS;
     };
 
-    const total = plan.items.length;
     for (let done = 0; done < total; done++) {
+        const item = plan.items[done];
+        if (handled.has(item)) continue;
         if (shouldStop()) {
             result.stopped = true;
             break;
         }
-        const item = plan.items[done];
         const mod = item.mod;
         const label = item.state === "online" || item.state === "known"
             ? (mod.name || mod.url.replace(/^https?:\/\/(www\.)?/, ""))
             : (mod.file?.name || fileNameOf(mod.url));
         onProgress(done, total, label);
         try {
-            const folderId = await folderFor(mod);
-            if (item.state === "known" && item.modId != null) {
+            const folderId = folderFor(mod);
+            if (item.notModFile) {
+                result.ignored.push(mod.file?.name || fileNameOf(mod.url));
+                continue;
+            }
+            if (item.state === "known" && item.modId != null && await modsApi.getModById(item.modId)) {
                 await place(item.modId, mod, folderId);
                 result.linked++;
+                continue;
+            }
+            const info = modioInfo.get(ModioApi.parseModLinks(mod.url) ?? "");
+            if (info && (item.state === "online" || item.state === "known")) {
+                const existing = await modsApi.getModByPlatformId(info.id, ModSourceType.Modio);
+                if (existing?.modId != null) {
+                    await place(existing.modId, mod, folderId);
+                    result.linked++;
+                } else {
+                    const modId = await adders.addModio(profile, info, folderId);
+                    if (modId == null) throw new Error(t("profileTransfer.notSaved"));
+                    await place(modId, mod, folderId);
+                    if (mod.originalName) await keepName(modId, mod, mod.originalName);
+                    result.added++;
+                    await logActivity('success', t("mintImport.added", {name: mod.name || mod.url}), mod.url, 'import');
+                }
                 continue;
             }
             if (item.state === "online" || item.state === "known") {
@@ -653,12 +798,6 @@ export async function runProfileImport(
             // local
             const fileName = mod.file?.name || fileNameOf(mod.url);
             if (item.path && await isThere(item.path)) {
-                // this computer has a mod using that file: put it in as it is
-                if (item.modId != null && await modsApi.getModById(item.modId)) {
-                    await place(item.modId, mod, folderId);
-                    result.linked++;
-                    continue;
-                }
                 const before = await modsApi.getModByUrl(item.path);
                 const r = await adders.addFromPath(profile, item.path, folderId);
                 const after = await modsApi.getModByUrl(item.path);
@@ -667,6 +806,7 @@ export async function runProfileImport(
                     continue;
                 }
                 await place(after.modId, mod, folderId);
+                await keepPakHub(after.modId, mod);
                 if (!before) {
                     await keepName(after.modId, mod, fileNameOf(item.path));
                     result.added++;
@@ -695,6 +835,7 @@ export async function runProfileImport(
                 }
                 await keepName(modId, mod, fileName);
             }
+            await keepPakHub(modId, mod);
             await modsApi.upsertModStatus({modId, isLocalNotFound: true});
             await place(modId, mod, folderId);
             result.missingAdded.push(fileName);

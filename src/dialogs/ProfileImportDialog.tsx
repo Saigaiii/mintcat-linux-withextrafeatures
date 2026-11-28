@@ -98,7 +98,9 @@ const STATE_ORDER: Record<string, number> = {missing: 0, foundElsewhere: 1, foun
 /** One local mod in the preview */
 function LocalFileRow({item}: { item: ImportItem }) {
     const file = item.mod.file!;
-    const tag = item.state === "missing"
+    const tag = item.notModFile
+        ? <Tooltip title={t("profileTransfer.notModFileTip")}><Tag color="default" style={{marginInlineEnd: 0}}>{t("profileTransfer.notModFile")}</Tag></Tooltip>
+        : item.state === "missing"
         ? <Tag color="red" style={{marginInlineEnd: 0}}>{t("profileTransfer.stateMissing")}</Tag>
         : item.state === "foundElsewhere"
             ? <Tag color="blue" style={{marginInlineEnd: 0}}>{t("profileTransfer.stateElsewhere")}</Tag>
@@ -111,12 +113,16 @@ function LocalFileRow({item}: { item: ImportItem }) {
                 <Typography.Text strong>{file.name}</Typography.Text>
                 {file.size > 0 && <Typography.Text type="secondary" style={{fontSize: 12}}>{formatBytes(file.size)}</Typography.Text>}
                 {item.folderPath && <Tag style={{marginInlineEnd: 0}}>{item.folderPath}</Tag>}
+                {item.mod.pakHub &&
+                    <Tooltip title={t("profileTransfer.pakHubTip")}>
+                        <Tag color="purple" style={{marginInlineEnd: 0}}>Pak Hub</Tag>
+                    </Tooltip>}
                 {item.sizeDiffers &&
                     <Tooltip title={t("profileTransfer.sizeDiffersTip")}>
                         <Tag color="orange" style={{marginInlineEnd: 0}}>{t("profileTransfer.sizeDiffers")}</Tag>
                     </Tooltip>}
             </Flex>
-            {item.state === "missing"
+            {item.state === "missing" && !item.notModFile
                 ? <Typography.Text type="secondary" style={{fontFamily: "monospace", fontSize: 12, wordBreak: "break-all"}}
                                    copyable={{text: file.path, tooltips: [t("missingLocal.copyPath"), t("missingLocal.copied")]}}>
                     {t("profileTransfer.wasAt", {path: file.path})}
@@ -141,18 +147,22 @@ export function ProfileImportDialog() {
     const [running, setRunning] = useState(false);
     const [progress, setProgress] = useState({done: 0, total: 0, label: ""});
     const [result, setResult] = useState<ProfileImportResult | null>(null);
+    const [taken, setTaken] = useState<string[]>([]);
     const stopRef = useRef(false);
-    const finderRef = useRef(new FileFinder());
+    /** Only the latest check's answer is shown (picking another file while one runs) */
+    const planRun = useRef(0);
 
     const replan = async (base: ImportPlan["data"], folders: string[]) => {
+        const run = ++planRun.current;
         setChecking(true);
         try {
-            finderRef.current.reset();
-            setPlan(await planProfileImport(base, folders, finderRef.current));
+            // a new search each time: files may have been copied in since
+            const next = await planProfileImport(base, folders, new FileFinder());
+            if (run === planRun.current) setPlan(next);
         } catch (e) {
-            setError(readError(e));
+            if (run === planRun.current) setError(readError(e));
         } finally {
-            setChecking(false);
+            if (run === planRun.current) setChecking(false);
         }
     };
 
@@ -164,8 +174,9 @@ export function ProfileImportDialog() {
         setLookIn([]);
         try {
             const data = parsePortableProfile(text ?? await readTextFile(path));
-            const taken = await (await IoC.get(ProfileService)).getProfileList().catch(() => [] as string[]);
-            setName(freeProfileName(data.profile.name, taken));
+            const names = await (await IoC.get(ProfileService)).getProfileList().catch(() => [] as string[]);
+            setTaken(names);
+            setName(freeProfileName(data.profile.name, names));
             await replan(data, []);
         } catch (e) {
             setError(readError(e));
@@ -258,8 +269,10 @@ export function ProfileImportDialog() {
         .filter(i => i.mod.file)
         .sort((a, b) => (STATE_ORDER[a.state] ?? 3) - (STATE_ORDER[b.state] ?? 3));
     const trimmed = name.trim();
-    const canImport = !!plan && !plan.otherGame && plan.items.length > 0 && !!trimmed && trimmed.length <= PROFILE_NAME_MAX && !checking;
-    const willAdd = summary ? summary.total - (addMissing ? 0 : summary.missing) : 0;
+    const nameTaken = !!trimmed && taken.includes(trimmed);
+    const canImport = !!plan && !plan.otherGame && plan.items.length > 0 && !!trimmed && !nameTaken
+        && trimmed.length <= PROFILE_NAME_MAX && !checking;
+    const willAdd = summary ? summary.total - summary.ignored - (addMissing ? 0 : summary.missing) : 0;
 
     return (
         <Modal open={open}
@@ -309,9 +322,12 @@ export function ProfileImportDialog() {
                         {plan.otherGame &&
                             <Alert type="error" showIcon message={t("profileTransfer.otherGame", {game: plan.otherGame})}/>}
 
-                        <Input addonBefore={t("profileTransfer.newName")} value={name} maxLength={PROFILE_NAME_MAX}
-                               disabled={running} autoComplete="off"
-                               onChange={(e) => setName(e.target.value)}/>
+                        <Flex vertical gap={2}>
+                            <Input addonBefore={t("profileTransfer.newName")} value={name} maxLength={PROFILE_NAME_MAX}
+                                   disabled={running} autoComplete="off" status={nameTaken || !trimmed ? "error" : undefined}
+                                   onChange={(e) => setName(e.target.value)}/>
+                            {nameTaken && <Typography.Text type="danger" style={{fontSize: 12}}>{t("Profile Already Exists")}</Typography.Text>}
+                        </Flex>
 
                         <Flex gap={6} wrap>
                             <Tag>{t("profileTransfer.countTotal", {count: summary.total})}</Tag>
@@ -319,6 +335,7 @@ export function ProfileImportDialog() {
                             {summary.online > 0 && <Tooltip title={t("profileTransfer.countOnlineTip")}><Tag color="blue">{t("profileTransfer.countOnline", {count: summary.online})}</Tag></Tooltip>}
                             {summary.found > 0 && <Tag color="green">{t("profileTransfer.countFound", {count: summary.found})}</Tag>}
                             {summary.missing > 0 && <Tag color="red">{t("profileTransfer.countMissing", {count: summary.missing})}</Tag>}
+                            {summary.ignored > 0 && <Tooltip title={t("profileTransfer.notModFileTip")}><Tag>{t("profileTransfer.countIgnored", {count: summary.ignored})}</Tag></Tooltip>}
                         </Flex>
 
                         {localItems.length > 0 && (
@@ -379,6 +396,8 @@ export function ProfileImportDialog() {
                                     items={result.missingAdded} type="warning"/>
                         <ResultList title={t("profileTransfer.skipped", {count: result.skipped.length})}
                                     items={result.skipped} type="danger"/>
+                        <ResultList title={t("profileTransfer.ignored", {count: result.ignored.length})}
+                                    items={result.ignored} type="warning"/>
                         <ResultList title={t("profileTransfer.brokenLinks", {count: result.brokenLinks.length})}
                                     items={result.brokenLinks} type="danger"/>
                         <ResultList title={t("mintImport.failedItems", {count: result.failed.length})}
