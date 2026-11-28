@@ -588,9 +588,7 @@ export class ConflictService {
     static setOutdated(results: ModOutdated[] | null, names?: Map<number, ConflictModMeta>, run?: number): void {
         if (run !== undefined && run !== outdatedRun) return;
         outdatedPending = false;
-        const waiters = outdatedWaiters;
-        outdatedWaiters = [];
-        waiters.forEach(w => w());
+        const before = new Set(outdatedMap.keys());
         outdatedMap.clear();
         outdatedChecked = results !== null;
         if (names) names.forEach((value, key) => {
@@ -600,10 +598,15 @@ export class ConflictService {
             if (result.files.length > 0) outdatedMap.set(result.modId, result);
         }
         bumpConflictVersion();
-        // the list shows an icon for these
-        for (const result of results ?? []) {
-            emitEvent('mod-conflict-update', {modId: result.modId, hasConflict: conflictMap.has(result.modId)});
-        }
+        // Only rows whose icon changes need to hear about it (a list can hold hundreds of mods)
+        const changed = new Set([...before].filter(id => !outdatedMap.has(id)));
+        outdatedMap.forEach((_, id) => {
+            if (!before.has(id)) changed.add(id);
+        });
+        changed.forEach(modId => emitEvent('mod-conflict-update', {modId, hasConflict: conflictMap.has(modId)}));
+        const waiters = outdatedWaiters;
+        outdatedWaiters = [];
+        waiters.forEach(w => w());
     }
 
     static getOutdated(modId: number): ModOutdated | null {

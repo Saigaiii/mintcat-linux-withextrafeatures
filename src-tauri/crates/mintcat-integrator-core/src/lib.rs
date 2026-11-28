@@ -6,6 +6,7 @@ pub mod conflict;
 pub mod drg;
 pub mod drgrc;
 pub mod installer;
+pub mod guarded_alloc;
 pub mod progress;
 pub mod text_diff;
 pub mod ue5;

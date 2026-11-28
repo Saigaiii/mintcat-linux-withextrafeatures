@@ -34,6 +34,43 @@ const CODE_VERSIONS: CodeVersions = CodeVersions {
     ue5: ObjectVersionUE5::DATA_RESOURCES,
 };
 
+/// Does every object in the file's export table fit in the file? (UE4 or UE5 package.) A
+/// broken table can give an object a size of terabytes, and a reader that reserves memory
+/// for it aborts the program, so such a file isn't given to it. Files whose summary isn't
+/// understood here are let through (the reader reports what it can't read).
+pub fn export_sizes_plausible(uasset: &[u8], data_len: usize) -> bool {
+    let Some(legacy) = i32_at(uasset, 4) else { return true };
+    if i32_at(uasset, 0).map(|t| t as u32) != Some(PACKAGE_TAG) || !(-9..=-6).contains(&legacy) {
+        return true;
+    }
+    let layouts: &[Layout] = match legacy {
+        -9 => &[Layout { saved_hash: true, soft_object_paths: true, cells: true }, Layout { saved_hash: true, soft_object_paths: true, cells: false }],
+        -8 => &[Layout { saved_hash: false, soft_object_paths: true, cells: false }, Layout { saved_hash: false, soft_object_paths: false, cells: false }],
+        _ => &[Layout { saved_hash: false, soft_object_paths: false, cells: false }],
+    };
+    let summaries: Vec<Summary> = layouts.iter().filter_map(|l| read_summary(uasset, *l).ok()).collect();
+    if summaries.is_empty() {
+        return true;
+    }
+    summaries.iter().any(|s| {
+        // Export entries are 104 bytes in UE4.27, 96 or more in UE5
+        [104usize, 96, 112, 100, 108, 120, 92, 88].iter().any(|size| {
+            (0..s.export_count).all(|i| {
+                let at = s.export_offset + i * size;
+                match (i64_at(uasset, at + 28), i64_at(uasset, at + 36)) {
+                    (Some(len), Some(off)) => len >= 0 && off >= 0 && (len as u64) <= data_len as u64
+                        && (off as u64).saturating_add(len as u64) <= data_len as u64,
+                    _ => false,
+                }
+            })
+        })
+    })
+}
+
+fn i64_at(b: &[u8], p: usize) -> Option<i64> {
+    b.get(p..p + 8).map(|s| i64::from_le_bytes(s.try_into().unwrap()))
+}
+
 /// A cooked UE5 package (Unreal's legacy file version -8 or lower)
 pub fn is_ue5_package(uasset: &[u8]) -> bool {
     uasset.len() >= 8
@@ -881,7 +918,7 @@ pub fn package_parts(pkg: &Package, force_raw: &HashSet<String>) -> (PartMap, Ha
                     } else {
                         canonical_hash_with(&resolve, code)
                     };
-                    let hash = hash_str(&format!("{}|{signature:?}|{:x}|{code_hash}", pkg.path(e.super_index), flags & !0x0000_0000));
+                    let hash = hash_str(&format!("{}|{signature:?}|{:x}|{code_hash}", pkg.path(e.super_index), flags));
                     parts.insert(key, AssetPart::new("function", outer_short.clone(), e.name.clone(), hash, None));
                 }
                 Some(_) => {

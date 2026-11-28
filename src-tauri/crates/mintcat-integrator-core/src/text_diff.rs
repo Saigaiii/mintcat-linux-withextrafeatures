@@ -263,15 +263,17 @@ fn diff_lines(a: &[&str], b: &[&str]) -> Option<Vec<Hunk>> {
     let offset = max as isize + 1;
     let at = |k: isize| (k + offset) as usize;
     let mut v = vec![0isize; 2 * max + 3];
-    // trace[d]: furthest points of every diagonal before step d
+    // trace[d]: furthest points of the diagonals -d-1..=d+1 before step d (only those are
+    // looked at again), so memory grows with the number of differences squared, not with
+    // the file length times them
     let mut trace: Vec<Vec<isize>> = Vec::new();
     let mut done = None;
     'search: for d in 0..=max as isize {
-        if d > 4000 {
+        if d > 2500 {
             // Too different to be worth a line-by-line answer
             return None;
         }
-        trace.push(v.clone());
+        trace.push(v[at(-d - 1)..=at(d + 1)].to_vec());
         let mut k = -d;
         while k <= d {
             let mut x = if k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]) { v[at(k + 1)] } else { v[at(k - 1)] + 1 };
@@ -293,10 +295,11 @@ fn diff_lines(a: &[&str], b: &[&str]) -> Option<Vec<Hunk>> {
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     let (mut x, mut y) = (n, m);
     for d in (0..=last).rev() {
-        let v = &trace[d as usize];
+        let window = &trace[d as usize];
+        let v = |k: isize| window[(k + d + 1) as usize];
         let k = x - y;
-        let prev_k = if k == -d || (k != d && v[at(k - 1)] < v[at(k + 1)]) { k + 1 } else { k - 1 };
-        let prev_x = if d == 0 { 0 } else { v[at(prev_k)] };
+        let prev_k = if k == -d || (k != d && v(k - 1) < v(k + 1)) { k + 1 } else { k - 1 };
+        let prev_x = if d == 0 { 0 } else { v(prev_k) };
         let prev_y = if d == 0 { 0 } else { prev_x - prev_k };
         // The diagonal (kept lines) that ended this step
         let (start_x, start_y) = if d == 0 { (0, 0) } else if prev_k == k + 1 { (prev_x, prev_y + 1) } else { (prev_x + 1, prev_y) };
@@ -469,6 +472,26 @@ mod tests {
         let a = again[0].parts.as_ref().unwrap();
         let b = again[1].parts.as_ref().unwrap();
         assert_eq!(a["line:000001"].hash, b["line:000001"].hash);
+    }
+
+    #[test]
+    fn big_files_stay_cheap() {
+        // 100k lines with scattered edits: answered, quickly and without huge memory
+        let a: Vec<String> = (0..100_000).map(|i| format!("line {i}")).collect();
+        let mut b = a.clone();
+        for i in (0..100_000).step_by(997) {
+            b[i] = format!("changed {i}");
+        }
+        let ar: Vec<&str> = a.iter().map(|s| s.as_str()).collect();
+        let br: Vec<&str> = b.iter().map(|s| s.as_str()).collect();
+        let started = std::time::Instant::now();
+        let hunks = diff_lines(&ar, &br).unwrap();
+        assert_eq!(hunks.len(), 101);
+        assert!(started.elapsed().as_secs() < 5);
+        // completely different: too different, no line-by-line answer
+        let c: Vec<String> = (0..10_000).map(|i| format!("other {i}")).collect();
+        let cr: Vec<&str> = c.iter().map(|s| s.as_str()).collect();
+        assert!(diff_lines(&ar[..10_000], &cr).is_none());
     }
 
     #[test]

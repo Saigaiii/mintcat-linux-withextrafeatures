@@ -3,6 +3,10 @@ use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::ptr;
 
 use anyhow::{Context, Result};
+/// Absurd memory requests from broken mod files mustn't abort MINTCAT (see guarded_alloc)
+#[global_allocator]
+static ALLOC: mintcat_integrator_core::guarded_alloc::GuardedAlloc = mintcat_integrator_core::guarded_alloc::GuardedAlloc;
+
 use mintcat_integrator_api::{
     CheckForeignPaksRequest, CheckInstalledRequest, CheckModConflictsRequest, ConflictAssetDiffRequest,
     ConflictAssetsSummaryRequest, FindGamePakRequest, OutdatedCheckRequest,

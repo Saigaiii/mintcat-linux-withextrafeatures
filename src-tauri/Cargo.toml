@@ -20,7 +20,7 @@ members = [
 [patch."https://github.com/trumank/repak"]
 oodle_loader = { path = "crates/oodle_loader" }
 
-# The blueprint code reader only knew Unreal Engine 4's cast codes; our copy also reads UE5's
+# The blueprint code reader only knew Unreal Engine 4's code; our copy also reads UE5's
 # (Rogue Core), for the conflict checker (crates/unreal_asset_kismet)
 [patch."https://github.com/trumank/unrealmodding"]
 unreal_asset_kismet = { path = "crates/unreal_asset_kismet" }

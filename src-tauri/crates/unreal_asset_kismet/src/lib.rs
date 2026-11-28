@@ -712,6 +712,13 @@ impl KismetPropertyPointer {
             >= KismetPropertyPointer::XFER_PROP_POINTER_SWITCH_TO_SERIALIZING_AS_FIELD_PATH_VERSION
         {
             let num_entries = asset.read_i32::<LE>()?;
+            // A field path names a property and its owners: a handful of names. A bigger or
+            // negative count is broken data; allocating for it could abort the program.
+            if !(0..=1024).contains(&num_entries) {
+                return Err(Error::invalid_file(format!(
+                    "Invalid property path length {num_entries}"
+                )));
+            }
             let mut names = Vec::with_capacity(num_entries as usize);
             for _i in 0..num_entries as usize {
                 names.push(asset.read_fname()?);
@@ -1137,7 +1144,9 @@ impl KismetExpression {
             if let Some(expr) = current_expr {
                 data.push(expr);
             }
-            current_expr = KismetExpression::new(asset).ok();
+            // A read error ends the list: ignoring it would retry at the same place forever
+            // (at the end of broken data the conflict check would hang)
+            current_expr = Some(KismetExpression::new(asset)?);
         }
         Ok(data)
     }

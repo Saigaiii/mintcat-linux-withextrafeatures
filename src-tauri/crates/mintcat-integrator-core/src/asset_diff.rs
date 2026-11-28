@@ -741,6 +741,11 @@ pub fn read_version(input: &VersionInput, version: EngineVersion, force_shallow:
         return VersionParts::new(None, None, file_hash, false);
     };
     let uexp = input.files.get(".uexp").map(|v| v.as_slice());
+    // A broken export table can make the reader reserve terabytes, which aborts the program
+    let data_len = main.len() + uexp.map_or(0, |d| d.len());
+    if !crate::ue5::export_sizes_plausible(main, data_len) {
+        return VersionParts::new(None, Some("the file's table of contents is broken".into()), file_hash, false);
+    }
     // A bug in the asset reader must not take the whole app down
     let shallow = |error: Option<String>| {
         match std::panic::catch_unwind(|| object_parts(main, uexp, version)) {

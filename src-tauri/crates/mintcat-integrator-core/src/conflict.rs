@@ -317,8 +317,9 @@ fn read_game_files(index: &GameIndex, wanted: &[String]) -> HashMap<String, Vec<
     out
 }
 
-/// Extensions of the files that make up one asset
-const ASSET_PART_EXTENSIONS: [&str; 5] = [".uasset", ".uexp", ".umap", ".ubulk", ".uptnl"];
+/// Extensions of an asset's files the comparison reads. Bulk data (.ubulk/.uptnl: texture
+/// mips, sounds) holds nothing it compares and can be huge, so it isn't read.
+const ASSET_PART_EXTENSIONS: [&str; 3] = [".uasset", ".uexp", ".umap"];
 
 /// The files of one compared item: an asset's files, or a text file itself
 fn files_of_asset(base: &str) -> Vec<String> {
@@ -513,6 +514,60 @@ pub fn conflict_assets_summary(request: ConflictAssetsSummaryRequest) -> anyhow:
     Ok(out)
 }
 
+/// Reads one mod's files when asked, opening each archive once: the outdated check goes
+/// through every game file a mod replaces, and holding them all at once could take
+/// gigabytes for a texture pack
+struct ModFileReader<'a> {
+    sources: HashMap<&'a str, &'a FileSource>,
+    paks: HashMap<PathBuf, Option<OpenPak>>,
+    zip_paks: HashMap<(PathBuf, String), Option<PakInMemory>>,
+}
+
+/// A pak open for reading, and one read from inside a zip (kept in memory, as zip entries
+/// can't be read at random)
+type OpenPak = (repak::PakReader, BufReader<fs::File>);
+type PakInMemory = (Vec<u8>, repak::PakReader);
+
+impl<'a> ModFileReader<'a> {
+    fn new(files: &'a ModFiles) -> Self {
+        ModFileReader {
+            sources: files.iter().map(|(p, s)| (p.as_str(), s)).collect(),
+            paks: HashMap::new(),
+            zip_paks: HashMap::new(),
+        }
+    }
+
+    fn read(&mut self, path: &str) -> Option<Vec<u8>> {
+        let source: &'a FileSource = self.sources.get(path)?;
+        match source {
+            FileSource::Disk(disk) => fs::read(disk).ok(),
+            FileSource::Pak { pak, entry } => {
+                let slot = self.paks.entry(pak.clone()).or_insert_with(|| open_pak(pak).ok());
+                let (reader, file) = slot.as_mut()?;
+                reader.get(entry, file).ok()
+            }
+            FileSource::ZipPak { zip, pak, entry } => {
+                let slot = self.zip_paks.entry((zip.clone(), pak.clone())).or_insert_with(|| {
+                    let data = read_zip_entry(zip, pak).ok()?;
+                    let reader = repak::PakBuilder::new().reader(&mut Cursor::new(data.as_slice())).ok()?;
+                    Some((data, reader))
+                });
+                let (data, reader) = slot.as_ref()?;
+                reader.get(entry, &mut Cursor::new(data.as_slice())).ok()
+            }
+        }
+    }
+}
+
+/// Can this asset have what the outdated check looks for (table rows, functions, events,
+/// variables)? Only blueprints, data tables and user structs can; textures, meshes, sounds,
+/// materials and particle effects can't, and are skipped without reading their data. Their
+/// class names are in the header's name list.
+fn may_have_structure(header: &[u8]) -> bool {
+    const NEEDLES: [&[u8]; 3] = [b"GeneratedClass\0", b"DataTable\0", b"UserDefinedStruct\0"];
+    NEEDLES.iter().any(|needle| header.windows(needle.len()).any(|w| w == *needle))
+}
+
 /// Items compared per mod at most, and the biggest asset compared (bigger ones are skipped)
 const OUTDATED_ITEMS_PER_MOD: usize = 1500;
 const OUTDATED_MAX_ASSET_BYTES: usize = 48 * 1024 * 1024;
@@ -540,6 +595,10 @@ pub fn check_outdated_copies(request: OutdatedCheckRequest) -> anyhow::Result<Ve
     );
     let timing = std::env::var_os("MINTCAT_CONFLICT_TIMING").is_some();
     let mut out = Vec::new();
+    let Ok(game_file) = fs::File::open(&index.path) else { return Ok(out) };
+    let mut game_reader = BufReader::new(game_file);
+    let mut read_game = |path: &str| index.entries.get(path).and_then(|entry| index.pak.get(entry, &mut game_reader).ok());
+    let mut skipped = 0usize;
     for mod_info in &request.mods {
         let Ok(files) = list_mod_files(mod_info, content_prefix) else { continue };
         let mut items: Vec<String> = files
@@ -557,29 +616,46 @@ pub fn check_outdated_copies(request: OutdatedCheckRequest) -> anyhow::Result<Ve
             items.truncate(OUTDATED_ITEMS_PER_MOD);
             result.incomplete = true;
         }
-        // What the comparison reads: bulk data (textures, sounds) isn't needed
-        let wanted: HashSet<String> = items.iter().flat_map(|item| files_of_asset(item))
-            .filter(|f| !f.ends_with(".ubulk") && !f.ends_with(".uptnl"))
-            .collect();
-        let picked: Vec<(&String, &FileSource)> = files.iter().filter(|(p, _)| wanted.contains(p)).map(|(p, s)| (p, s)).collect();
-        let mod_files = read_sources(&picked);
-        let wanted: Vec<String> = wanted.into_iter().collect();
-        let sources = AssetSources {
-            mods: HashMap::from([(mod_info.mod_id, mod_files)]),
-            game: Some(read_game_files(&index, &wanted)),
-        };
+        let mut reader = ModFileReader::new(&files);
+        // One item at a time: only its files are held
         for item in &items {
             if started.elapsed() > budget {
                 result.incomplete = true;
                 break;
             }
-            let size: usize = files_of_asset(item).iter()
-                .filter_map(|f| sources.mods[&mod_info.mod_id].get(f).map(|d| d.len()))
-                .sum();
+            let wanted = files_of_asset(item);
+            let mut mod_files: HashMap<String, Vec<u8>> = HashMap::new();
+            if crate::text_diff::text_format(item).is_none() {
+                // The header first: most replaced files can't lack what's looked for
+                let Some((main, header)) = [".uasset", ".umap"].iter()
+                    .find_map(|ext| reader.read(&format!("{item}{ext}")).map(|d| (format!("{item}{ext}"), d))) else { continue };
+                if !may_have_structure(&header) {
+                    skipped += 1;
+                    continue;
+                }
+                mod_files.insert(main, header);
+            }
+            let mut size: usize = mod_files.values().map(|d| d.len()).sum();
+            for file in &wanted {
+                if mod_files.contains_key(file) {
+                    continue;
+                }
+                if let Some(data) = reader.read(file) {
+                    size += data.len();
+                    mod_files.insert(file.clone(), data);
+                }
+            }
             if size > OUTDATED_MAX_ASSET_BYTES {
                 result.incomplete = true;
                 continue;
             }
+            let game_files: HashMap<String, Vec<u8>> = wanted.iter()
+                .filter_map(|file| read_game(file).map(|data| (file.clone(), data)))
+                .collect();
+            let sources = AssetSources {
+                mods: HashMap::from([(mod_info.mod_id, mod_files)]),
+                game: Some(game_files),
+            };
             let one = std::time::Instant::now();
             let (game, versions) = read_asset_versions(&sources, item, &[mod_info.mod_id]);
             result.checked += 1;
@@ -604,7 +680,7 @@ pub fn check_outdated_copies(request: OutdatedCheckRequest) -> anyhow::Result<Ve
         out.push(result);
     }
     if timing {
-        eprintln!("  outdated check done in {:?}", started.elapsed());
+        eprintln!("  outdated check done in {:?} ({skipped} files without code, rows or variables skipped)", started.elapsed());
     }
     Ok(out)
 }
@@ -1060,6 +1136,28 @@ mod tests {
             game_name: None, game_pak_path: None, mods: vec![info(1, &old)],
         }).unwrap();
         assert!(none.is_empty());
+    }
+
+    #[test]
+    fn only_assets_that_can_have_code_rows_or_variables_are_compared() {
+        let header = |names: &[&str]| {
+            let mut b = vec![0xC1, 0x83, 0x2A, 0x9E];
+            for n in names {
+                b.extend(((n.len() + 1) as i32).to_le_bytes());
+                b.extend(n.as_bytes());
+                b.push(0);
+                b.extend([0, 0, 0, 0]);
+            }
+            b
+        };
+        assert!(may_have_structure(&header(&["/Script/Engine", "BlueprintGeneratedClass", "Default__X_C"])));
+        assert!(may_have_structure(&header(&["WidgetBlueprintGeneratedClass"])));
+        assert!(may_have_structure(&header(&["DataTable", "RowStruct"])));
+        assert!(may_have_structure(&header(&["UserDefinedStruct"])));
+        assert!(!may_have_structure(&header(&["/Script/Engine", "Texture2D", "T_Gun_D"])));
+        assert!(!may_have_structure(&header(&["NiagaraSystem", "NiagaraEmitter"])));
+        // a name that only contains the word isn't enough
+        assert!(!may_have_structure(&header(&["DataTableRowHandle_Thing"])));
     }
 
     fn legacy_locres(entries: &[(&str, &str, &str)]) -> Vec<u8> {
