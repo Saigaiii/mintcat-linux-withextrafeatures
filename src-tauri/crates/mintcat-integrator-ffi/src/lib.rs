@@ -5,12 +5,12 @@ use std::ptr;
 use anyhow::{Context, Result};
 use mintcat_integrator_api::{
     CheckForeignPaksRequest, CheckInstalledRequest, CheckModConflictsRequest, ConflictAssetDiffRequest,
-    ConflictAssetsSummaryRequest, FindGamePakRequest,
+    ConflictAssetsSummaryRequest, FindGamePakRequest, OutdatedCheckRequest,
     InstallEvent, InstallProgress, InstallRequest, PathRequest, UninstallModsRequest,
 };
 use mintcat_integrator_core::{
     check_foreign_paks_by_game_path, check_installed_by_game_path, check_mod_conflicts_with_game,
-    conflict_asset_diff, conflict_assets_summary,
+    check_outdated_copies, conflict_asset_diff, conflict_assets_summary,
     find_game_pak_by_name, install_mods_with_progress, is_valid_mod_directory, is_valid_zip,
     uninstall_mods_by_game_path,
 };
@@ -101,6 +101,7 @@ pub unsafe extern "C" fn mintcat_backend_runtime_manifest(
                 {"name": "check_mod_conflicts", "mode": "requestResponse"},
                 {"name": "conflict_asset_diff", "mode": "requestResponse"},
                 {"name": "conflict_assets_summary", "mode": "requestResponse"},
+                {"name": "check_outdated_copies", "mode": "requestResponse"},
                 {"name": "validate_zip_file", "mode": "requestResponse"},
                 {"name": "launch_steam_game", "mode": "requestResponse"},
                 {"name": "check_steam_game", "mode": "requestResponse"},
@@ -386,6 +387,11 @@ unsafe fn backend_invoke(
         "conflict_assets_summary" => {
             backend_command_response(envelope.payload, |request: ConflictAssetsSummaryRequest| {
                 conflict_assets_summary(request)
+            })
+        }
+        "check_outdated_copies" => {
+            backend_command_response(envelope.payload, |request: OutdatedCheckRequest| {
+                check_outdated_copies(request)
             })
         }
         "validate_zip_file" => backend_command_response(envelope.payload, |request: PathRequest| {

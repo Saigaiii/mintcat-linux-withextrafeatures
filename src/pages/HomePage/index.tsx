@@ -790,8 +790,12 @@ export class HomePage extends BasePage<any, ModListPageState> {
                 return;
             }
             const found = ConflictService.getAllConflicts().length;
+            const outdated = ConflictService.allOutdated().length;
             await logActivity(found ? 'warning' : 'success', found ? t("log.conflicts.found", {count: found}) : t("log.conflicts.none"), undefined, 'conflicts');
-            if (found === 0) {
+            if (outdated > 0) {
+                await logActivity('warning', t("log.conflicts.outdated", {count: outdated}), undefined, 'conflicts');
+            }
+            if (found === 0 && outdated === 0) {
                 message.success(t("No conflicts detected"));
                 return;
             }

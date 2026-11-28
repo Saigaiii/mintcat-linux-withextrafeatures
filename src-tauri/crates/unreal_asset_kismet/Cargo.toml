@@ -1,0 +1,19 @@
+# Copy of unrealmodding's unreal_asset_kismet (https://github.com/trumank/unrealmodding, branch
+# "patches", rev 77475d8, MIT), used through [patch] in ../../Cargo.toml. The only change: the
+# cast codes of Unreal Engine 5 blueprint code (Rogue Core), see README.md.
+[package]
+name = "unreal_asset_kismet"
+version = "0.1.16"
+authors = ["AstroTechies", "localcc", "konsti219"]
+description = "Kismet implementations for unreal_asset"
+license = "MIT"
+edition = "2021"
+
+[dependencies]
+unreal_asset_base = { git = "https://github.com/trumank/unrealmodding", branch = "patches" }
+unreal_asset_proc_macro = { git = "https://github.com/trumank/unrealmodding", branch = "patches" }
+
+byteorder = "1.4.3"
+enum_dispatch = "0.3.12"
+num_enum = "0.6.1"
+ordered-float = "3.7.0"

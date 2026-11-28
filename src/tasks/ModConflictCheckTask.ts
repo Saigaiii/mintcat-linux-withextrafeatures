@@ -4,7 +4,9 @@ import { IoC } from '@/core/IoC.ts';
 import { StorageAPI } from '@/storage';
 import { exists, stat } from '@tauri-apps/plugin-fs';
 import { t } from 'i18next';
-import { ConflictService, ConflictModMeta, ModConflictResponse, ConflictAssetSummary } from '@/services/ConflictService';
+import {
+    ConflictService, ConflictModMeta, ModConflictResponse, ConflictAssetSummary, ModOutdated, isTextFile,
+} from '@/services/ConflictService';
 import { flattenTreeModIds, sortByDisplayOrder } from '@/utils/ModDisplayOrder';
 import { emitEvent } from '@/events';
 import { BackendRuntimeApi } from '@/apis/BackendRuntimeApi';
@@ -25,16 +27,20 @@ async function isValidUnpackedMod(dirPath: string): Promise<boolean> {
     }
 }
 
-/** Assets (.uasset/.umap based) shared by two or more mods, for the part-by-part comparison */
+/**
+ * Items shared by two or more mods, for the part-by-part comparison: assets (.uasset/.umap
+ * based, by path without extension) and text, config and localization files (by full path)
+ */
 function sharedAssets(conflicts: ModConflictResponse[]): { assetPath: string; modIds: number[] }[] {
     const byAsset = new Map<string, Set<number>>();
     for (const conflict of conflicts) {
         for (const file of conflict.conflicting_files) {
             const match = /^(.*)\.(uasset|umap)$/i.exec(file);
-            if (!match) continue;
-            const set = byAsset.get(match[1]) ?? new Set<number>();
+            const key = match ? match[1] : isTextFile(file) ? file : null;
+            if (!key) continue;
+            const set = byAsset.get(key) ?? new Set<number>();
             set.add(conflict.mod_id);
-            byAsset.set(match[1], set);
+            byAsset.set(key, set);
         }
     }
     return Array.from(byAsset.entries())
@@ -105,6 +111,7 @@ export class ModConflictCheckTask implements ITask {
         if (enabledProfileMods.length === 0) {
             await context.setMessage(t('No enabled mods'));
             ConflictService.clearAll();
+            ConflictService.setOutdated(null);
             await context.updateProgress(100);
             return;
         }
@@ -169,6 +176,8 @@ export class ModConflictCheckTask implements ITask {
         if (modInfoList.length < 2) {
             await context.setMessage(t('conflict.notEnoughMods'));
             ConflictService.clearAll();
+            ConflictService.setDiffContext({gameName, gamePakPath, mods: modInfoList});
+            await this.checkOutdated(context, modInfoList, modMeta, gameName, gamePakPath);
             await context.updateProgress(100);
             return;
         }
@@ -194,15 +203,13 @@ export class ModConflictCheckTask implements ITask {
             if (conflicts.length === 0) {
                 await context.setMessage(t('No conflicts detected'));
                 ConflictService.clearAll();
+                ConflictService.setDiffContext({gameName, gamePakPath, mods: modInfoList});
             } else {
                 // Store conflicts in service
                 ConflictService.setConflicts(conflicts, modMeta);
                 const conflicting = new Set(conflicts.map(c => c.mod_id));
-                ConflictService.setDiffContext({
-                    gameName,
-                    gamePakPath,
-                    mods: modInfoList.filter(m => conflicting.has(m.mod_id)),
-                });
+                // Every mod: the outdated check's comparisons need the ones without conflicts too
+                ConflictService.setDiffContext({gameName, gamePakPath, mods: modInfoList});
 
                 // What each mod changes in the shared assets, compared to the game: tells
                 // copies that make the same changes from ones that change different parts
@@ -240,6 +247,45 @@ export class ModConflictCheckTask implements ITask {
             throw new Error(`${t('Conflict check failed')}: ${error}`);
         }
 
+        await this.checkOutdated(context, modInfoList, modMeta, gameName, gamePakPath);
         await context.updateProgress(100);
+    }
+
+    /**
+     * Compare every game file the mods replace with the game's current version: a copy that
+     * lacks rows, functions, events, variables or strings the game has now was most likely made
+     * for an older version, and while it's used, what the game added to that file is gone.
+     */
+    private async checkOutdated(
+        context: ITaskContext,
+        mods: ConflictCheckModInfo[],
+        meta: Map<number, ConflictModMeta>,
+        gameName: string | undefined,
+        gamePakPath: string | undefined,
+    ): Promise<void> {
+        // Big audio paks only hold sounds, which aren't compared
+        const candidates = mods.filter(m => !meta.get(m.mod_id)?.audioOnly);
+        if (!gamePakPath || candidates.length === 0) {
+            ConflictService.setOutdated(null);
+            return;
+        }
+        await context.setMessage(t('conflict.checkingOutdated'));
+        try {
+            const results = await BackendRuntimeApi.invoke<ModOutdated[]>('check_outdated_copies', {
+                gameName: gameName ?? null,
+                gamePakPath,
+                mods: candidates.map(m => ({modId: m.mod_id, cachePath: m.cache_path, isUnpacked: m.is_unpacked})),
+            });
+            ConflictService.setOutdated(results, meta);
+            const count = results.filter(r => r.files.length > 0).length;
+            const conflicts = ConflictService.getAllConflicts().length;
+            const parts = [conflicts > 0 ? `${t('Detected')} ${conflicts} ${t('mods with conflicts')}` : t('No conflicts detected')];
+            if (count > 0) parts.push(t('conflict.outdated.statusCount', {count}));
+            await context.setMessage(parts.join(' · '));
+        } catch (error) {
+            // Only this extra check is missing; the conflict results stand
+            console.warn('Checking mods against the game version failed:', error);
+            ConflictService.setOutdated(null);
+        }
     }
 }

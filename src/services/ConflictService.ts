@@ -51,6 +51,29 @@ export interface ModAssetChanges {
     kinds: Record<string, number>;
     examples: string[];
     shallow?: boolean;
+    /** How it was compared when not as a UE4 asset: ue5, ini, json, locres, lines */
+    format?: string;
+    /** Things the game's version has that this copy lacks (rows, functions, events, variables, strings) */
+    missing?: number;
+    missingExamples?: string[];
+}
+
+/** A game file a mod replaces with a copy lacking things the current game has (backend: OutdatedFile) */
+export interface OutdatedFile {
+    assetPath: string;
+    missing: number;
+    /** "kind|owner|name" */
+    missingExamples: string[];
+    changed: number;
+    format?: string;
+}
+
+/** backend: ModOutdated */
+export interface ModOutdated {
+    modId: number;
+    checked: number;
+    incomplete: boolean;
+    files: OutdatedFile[];
 }
 
 /** How two mods' versions of one asset relate (backend: AssetPairChanges) */
@@ -106,6 +129,10 @@ export interface ConflictModMeta {
 const modMetaMap = new Map<number, ConflictModMeta>();
 const assetSummaries = new Map<string, ConflictAssetSummary>();
 let diffContext: ConflictDiffContext | null = null;
+/** Game files each mod replaces with copies older than the game (last check) */
+const outdatedMap = new Map<number, ModOutdated>();
+/** The last check compared the mods with the game's current files */
+let outdatedChecked = false;
 
 /**
  * How much a conflict matters:
@@ -141,8 +168,10 @@ export interface ConflictPair {
 export interface ConflictAsset {
     /** Path without the extension, minus the "fsd/content/" prefix */
     path: string;
-    /** Full normalized path without the extension (key of the part-by-part comparison) */
+    /** Full normalized path without the extension */
     base: string;
+    /** Key of the part-by-part comparison: `base`, or for a text file its full path */
+    compareKey: string;
     extensions: string[];
     rating: ConflictRating;
     /** What the loser loses in this asset (see AssetOutcome) */
@@ -157,6 +186,11 @@ export interface ConflictAsset {
     loserValuesOnly?: boolean;
     /** Names of a few clashing parts ("kind|owner|name") */
     clashExamples?: string[];
+    /** The used (winning) copy lacks things the game's current version has: probably made for an older game version */
+    winnerMissing?: number;
+    winnerMissingExamples?: string[];
+    /** How it was compared when not as a UE4 asset (ue5, ini, json, locres, lines) */
+    format?: string;
 }
 
 /**
@@ -207,6 +241,17 @@ export function classifyAsset(path: string, extensions: string[]): 'cosmetic' | 
 
 const ASSET_EXTENSIONS = ['.uasset', '.uexp', '.ubulk', '.umap', '.uptnl'];
 
+/** Files compared by content (settings, strings or lines) rather than as assets; same list as the backend's text_diff */
+export const TEXT_EXTENSIONS = [
+    '.ini', '.cfg', '.json', '.locres', '.txt', '.lua', '.csv', '.xml', '.yaml', '.yml', '.md', '.toml',
+    '.uplugin', '.uproject', '.po', '.html', '.js', '.py',
+];
+
+export function isTextFile(path: string): boolean {
+    const lower = path.toLowerCase();
+    return TEXT_EXTENSIONS.some(ext => lower.endsWith(ext));
+}
+
 function splitAsset(file: string): { base: string; ext: string } {
     for (const candidate of ASSET_EXTENSIONS) {
         if (file.endsWith(candidate)) {
@@ -222,25 +267,33 @@ function displayAssetPath(base: string): string {
     return base.replace(/^(fsd|roguecore)\/content\//, '');
 }
 
-/** Files that make up assets the backend can compare part by part */
-function isComparableAsset(extensions: string[]): boolean {
-    return extensions.includes('.uasset') || extensions.includes('.umap');
+/** Files that make up assets (or text files) the backend can compare part by part */
+export function isComparableAsset(extensions: string[]): boolean {
+    return extensions.includes('.uasset') || extensions.includes('.umap')
+        || (extensions.length === 1 && TEXT_EXTENSIONS.includes(extensions[0]));
 }
 
 /**
  * What the loser loses in one asset, from the part-by-part comparison (if there is one)
  */
-function assetOutcome(base: string, winnerId: number, loserId: number, allIdentical: boolean):
-    Pick<ConflictAsset, 'outcome' | 'loserOnly' | 'clashes' | 'sameParts' | 'loserValuesOnly' | 'clashExamples'> {
-    if (allIdentical) return {outcome: 'identical'};
-    const summary = assetSummaries.get(base);
+function assetOutcome(key: string, winnerId: number, loserId: number, allIdentical: boolean):
+    Pick<ConflictAsset, 'outcome' | 'loserOnly' | 'clashes' | 'sameParts' | 'loserValuesOnly' | 'clashExamples'
+        | 'winnerMissing' | 'winnerMissingExamples' | 'format'> {
+    const summary = assetSummaries.get(key);
+    const winner = summary?.mods[String(winnerId)];
+    const used = winner?.missing ? {winnerMissing: winner.missing, winnerMissingExamples: winner.missingExamples ?? []} : {};
+    const format = winner?.format ?? summary?.mods[String(loserId)]?.format;
+    if (allIdentical) return {outcome: 'identical', ...used, format};
     const pair = summary?.pairs.find(p => (p.a === winnerId && p.b === loserId) || (p.a === loserId && p.b === winnerId));
-    if (!summary || !pair) return {outcome: 'unknown'};
+    if (!summary || !pair) return {outcome: 'unknown', ...used, format};
     const loserIsA = pair.a === loserId;
     const loserOnly = loserIsA ? pair.onlyA : pair.onlyB;
     const loserValuesOnly = loserIsA ? pair.onlyAValues : pair.onlyBValues;
     const outcome: AssetOutcome = pair.clash > 0 ? 'clash' : loserOnly > 0 ? 'separate' : 'sameChanges';
-    return {outcome, loserOnly, clashes: pair.clash, sameParts: pair.same, loserValuesOnly, clashExamples: pair.clashExamples};
+    return {
+        outcome, loserOnly, clashes: pair.clash, sameParts: pair.same, loserValuesOnly, clashExamples: pair.clashExamples,
+        ...used, format,
+    };
 }
 
 /**
@@ -248,24 +301,30 @@ function assetOutcome(base: string, winnerId: number, loserId: number, allIdenti
  * @param identical files whose content is the same in both mods
  */
 function groupFilesByAsset(files: string[], identical: Set<string> | undefined, winnerId: number, loserId: number, newFiles: Set<string>): ConflictAsset[] {
-    const groups = new Map<string, { exts: Set<string>; files: string[]; base: string }>();
+    const groups = new Map<string, { exts: Set<string>; files: string[]; base: string; path: string }>();
     for (const file of files) {
         const {base, ext} = splitAsset(file);
-        const display = displayAssetPath(base);
-        if (!groups.has(display)) groups.set(display, {exts: new Set(), files: [], base});
-        const group = groups.get(display)!;
+        const path = displayAssetPath(base);
+        // a text file is its own item (a.ini and a.json share a name but aren't one asset)
+        const key = isTextFile(file) ? `${path}|${ext}` : path;
+        if (!groups.has(key)) groups.set(key, {exts: new Set(), files: [], base, path});
+        const group = groups.get(key)!;
         if (ext) group.exts.add(ext);
         group.files.push(file);
     }
-    return Array.from(groups.entries())
-        .map(([path, group]) => {
+    return Array.from(groups.values())
+        .map(group => {
+            const path = group.path;
             const extensions = Array.from(group.exts).sort();
             const allIdentical = !!identical && group.files.every(f => identical.has(f));
-            const result = assetOutcome(group.base, winnerId, loserId, allIdentical);
+            // A text file is compared on its own (two text files can share a name, e.g. a.ini and a.json)
+            const compareKey = extensions.length === 1 && TEXT_EXTENSIONS.includes(extensions[0])
+                ? group.base + extensions[0] : group.base;
+            const result = assetOutcome(compareKey, winnerId, loserId, allIdentical);
             const nothingLost = result.outcome === 'identical' || result.outcome === 'sameChanges';
             const rating: ConflictRating = nothingLost ? 'harmless' : classifyAsset(path, extensions);
             return {
-                path, base: group.base, extensions, rating, ...result,
+                path, base: group.base, compareKey, extensions, rating, ...result,
                 newFile: group.files.every(f => newFiles.has(f)),
             };
         })
@@ -494,6 +553,41 @@ export class ConflictService {
         return Array.from(conflictMap.values()).some(info => info.gameChecked);
     }
 
+    /** Mods' copies of game files that lack what the current game version has (from the last check) */
+    static setOutdated(results: ModOutdated[] | null, names?: Map<number, ConflictModMeta>): void {
+        outdatedMap.clear();
+        outdatedChecked = results !== null;
+        if (names) names.forEach((value, key) => {
+            if (!modMetaMap.has(key)) modMetaMap.set(key, value);
+        });
+        for (const result of results ?? []) {
+            if (result.files.length > 0) outdatedMap.set(result.modId, result);
+        }
+        bumpConflictVersion();
+        // the list shows an icon for these
+        for (const result of results ?? []) {
+            emitEvent('mod-conflict-update', {modId: result.modId, hasConflict: conflictMap.has(result.modId)});
+        }
+    }
+
+    static getOutdated(modId: number): ModOutdated | null {
+        return outdatedMap.get(modId) ?? null;
+    }
+
+    static hasOutdated(modId: number): boolean {
+        return outdatedMap.has(modId);
+    }
+
+    /** Mods with outdated copies, most missing first */
+    static allOutdated(): ModOutdated[] {
+        const total = (m: ModOutdated) => m.files.reduce((n, f) => n + f.missing, 0);
+        return Array.from(outdatedMap.values()).sort((a, b) => total(b) - total(a));
+    }
+
+    static outdatedWasChecked(): boolean {
+        return outdatedChecked;
+    }
+
     static setDiffContext(context: ConflictDiffContext | null): void {
         diffContext = context;
     }
@@ -512,6 +606,11 @@ export class ConflictService {
      * update right away instead of waiting for the next check
      */
     static forgetMod(modId: number): void {
+        if (outdatedMap.delete(modId) && !conflictMap.has(modId)) {
+            bumpConflictVersion();
+            emitEvent('mod-conflict-update', {modId, hasConflict: false});
+            return;
+        }
         if (!conflictMap.has(modId)) return;
         conflictMap.delete(modId);
         fileIndexCache = null;

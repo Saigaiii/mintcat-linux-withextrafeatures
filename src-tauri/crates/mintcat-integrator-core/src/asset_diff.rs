@@ -30,11 +30,20 @@ pub struct AssetPart {
     pub name: String,
     pub hash: String,
     pub value: Option<String>,
+    /// Stored bytes of an object compared as a whole: versions whose bytes differ only in
+    /// how references are numbered get the same hash (see [unify_raw_parts])
+    pub raw: Option<std::sync::Arc<crate::ue5::RawObject>>,
+}
+
+impl AssetPart {
+    pub fn new(kind: &'static str, owner: impl Into<String>, name: impl Into<String>, hash: String, value: Option<String>) -> Self {
+        AssetPart { kind, owner: owner.into(), name: name.into(), hash, value, raw: None }
+    }
 }
 
 pub type PartMap = BTreeMap<String, AssetPart>;
 
-fn hash_str(s: &str) -> String {
+pub(crate) fn hash_str(s: &str) -> String {
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     s.hash(&mut hasher);
     format!("{:016x}", hasher.finish())
@@ -79,9 +88,16 @@ fn object_path(asset: &Asset<Cursor<Vec<u8>>>, index: PackageIndex, depth: usize
     }
 }
 
+/// Readable path of an object by package index (import < 0, export > 0)
+pub(crate) type Resolve<'a> = &'a dyn Fn(i32) -> String;
+
 /// Debug text with every `PackageIndex { index: N }` replaced by the object's path, so two
 /// versions whose import/export tables are ordered differently still compare equal.
 fn canonical(asset: &Asset<Cursor<Vec<u8>>>, debug: &str) -> String {
+    canonical_with(&|n| object_path(asset, PackageIndex::new(n), 0), debug)
+}
+
+pub(crate) fn canonical_with(resolve: Resolve, debug: &str) -> String {
     const NEEDLE: &str = "PackageIndex { index: ";
     let mut out = String::with_capacity(debug.len());
     let mut rest = debug;
@@ -92,7 +108,7 @@ fn canonical(asset: &Asset<Cursor<Vec<u8>>>, debug: &str) -> String {
         match after[..end].trim().parse::<i32>() {
             Ok(n) => {
                 out.push('<');
-                out.push_str(&object_path(asset, PackageIndex::new(n), 0));
+                out.push_str(&resolve(n));
                 out.push('>');
                 rest = &after[(end + 2).min(after.len())..];
             }
@@ -187,16 +203,19 @@ impl<O: SinkOut> std::fmt::Write for CanonicalSink<'_, O> {
 /// Hash of a value's Debug text with references resolved to names (same text as
 /// `canonical(format!("{value:?}"))`, without building the big string)
 fn canonical_hash<T: std::fmt::Debug + ?Sized>(asset: &Asset<Cursor<Vec<u8>>>, value: &T) -> String {
+    canonical_hash_with(&|n| object_path(asset, PackageIndex::new(n), 0), value)
+}
+
+pub(crate) fn canonical_hash_with<T: std::fmt::Debug + ?Sized>(resolve: Resolve, value: &T) -> String {
     use std::fmt::Write;
-    let resolve = |n: i32| object_path(asset, PackageIndex::new(n), 0);
-    let mut sink = CanonicalSink::new(&resolve, std::collections::hash_map::DefaultHasher::new());
+    let mut sink = CanonicalSink::new(resolve, std::collections::hash_map::DefaultHasher::new());
     let _ = write!(sink, "{value:?}");
     format!("{:016x}", sink.into_out().finish())
 }
 
 /// Replace the number after each needle with that number minus `base` (jump targets inside
 /// a piece of the event graph, so they don't change when code before that piece grows)
-fn rebase_offsets(text: &str, needles: &[&str], base: i64) -> String {
+pub(crate) fn rebase_offsets(text: &str, needles: &[&str], base: i64) -> String {
     let mut out = text.to_string();
     for needle in needles {
         let mut result = String::with_capacity(out.len());
@@ -220,7 +239,7 @@ fn rebase_offsets(text: &str, needles: &[&str], base: i64) -> String {
 }
 
 /// Code positions inside the event graph (jumps, switch cases, latent action resume points)
-const JUMP_NEEDLES: [&str; 5] = [
+pub(crate) const JUMP_NEEDLES: [&str; 5] = [
     "code_offset: ",
     "pushing_address: ",
     "end_goto_offset: ",
@@ -229,9 +248,9 @@ const JUMP_NEEDLES: [&str; 5] = [
 ];
 
 /// The entry offset an event stub passes to the event graph
-const ENTRY_NEEDLE: &str = "ExIntConst { token: ExIntConst, value: ";
+pub(crate) const ENTRY_NEEDLE: &str = "ExIntConst { token: ExIntConst, value: ";
 
-fn mask_numbers_after(text: &str, needle: &str) -> String {
+pub(crate) fn mask_numbers_after(text: &str, needle: &str) -> String {
     let mut result = String::with_capacity(text.len());
     let mut rest = text;
     while let Some(pos) = rest.find(needle) {
@@ -245,7 +264,7 @@ fn mask_numbers_after(text: &str, needle: &str) -> String {
     result
 }
 
-fn short(text: String) -> String {
+pub(crate) fn short(text: String) -> String {
     const MAX: usize = 160;
     if text.chars().count() > MAX {
         let cut: String = text.chars().take(MAX - 1).collect();
@@ -341,12 +360,12 @@ fn prop_key_name(prop: &Property) -> String {
     if dup > 0 { format!("{name}[{dup}]") } else { name }
 }
 
-fn is_ubergraph(name: &str) -> bool {
+pub(crate) fn is_ubergraph(name: &str) -> bool {
     name.starts_with("ExecuteUbergraph_")
 }
 
 /// Calls into the event graph made by an event stub: (event graph export, entry offset)
-fn ubergraph_entries(code: &[KismetExpression]) -> Vec<(PackageIndex, i64)> {
+pub(crate) fn ubergraph_entries(code: &[KismetExpression]) -> Vec<(PackageIndex, i64)> {
     let mut out = Vec::new();
     for ex in code {
         let (node, params) = match ex {
@@ -361,12 +380,19 @@ fn ubergraph_entries(code: &[KismetExpression]) -> Vec<(PackageIndex, i64)> {
     out
 }
 
-fn expression_size(asset: &Asset<Cursor<Vec<u8>>>, ex: &KismetExpression) -> Option<usize> {
+/// Versions the code was read with (needed to measure statements)
+#[derive(Clone, Copy)]
+pub(crate) struct CodeVersions {
+    pub object: unreal_asset::object_version::ObjectVersion,
+    pub ue5: unreal_asset::object_version::ObjectVersionUE5,
+}
+
+fn expression_size(versions: CodeVersions, ex: &KismetExpression) -> Option<usize> {
     let mut buf = Cursor::new(vec![]);
     let mut writer = unreal_asset::reader::raw_writer::RawWriter::new(
         &mut buf,
-        asset.get_object_version(),
-        asset.get_object_version_ue5(),
+        versions.object,
+        versions.ue5,
         false,
         unreal_asset::containers::NameMap::new(),
     );
@@ -413,7 +439,9 @@ pub fn asset_parts(uasset: Vec<u8>, uexp: Option<Vec<u8>>, version: EngineVersio
                 let code = &f.struct_export.script_bytecode;
                 if is_ubergraph(&object_name) {
                     if let Some(code) = code {
-                        add_event_graph_parts(&asset, index, &object_name, code, entries.get(&index), &mut add);
+                        let resolve = |n: i32| object_path(&asset, PackageIndex::new(n), 0);
+                        let versions = CodeVersions { object: asset.get_object_version(), ue5: asset.get_object_version_ue5() };
+                        add_event_graph_parts(&resolve, versions, &path, &object_name, code, entries.get(&index), &mut add);
                     }
                     continue;
                 }
@@ -434,6 +462,7 @@ pub fn asset_parts(uasset: Vec<u8>, uexp: Option<Vec<u8>>, version: EngineVersio
                     name: object_name.clone(),
                     hash: hash_str(&format!("{signature}|{flags}|{body}")),
                     value: None,
+                    raw: None,
                 });
             }
             Export::ClassExport(c) => {
@@ -447,6 +476,7 @@ pub fn asset_parts(uasset: Vec<u8>, uexp: Option<Vec<u8>>, version: EngineVersio
                         hash: canonical_hash(&asset, prop),
                         value: Some(short(format!("{:?}", prop).split('(').next().unwrap_or("").to_string()))
                             .filter(|s| !s.is_empty()),
+                        raw: None,
                     });
                 }
                 let parent = name_of(&asset, c.struct_export.super_struct);
@@ -457,18 +487,25 @@ pub fn asset_parts(uasset: Vec<u8>, uexp: Option<Vec<u8>>, version: EngineVersio
                     name: object_name.clone(),
                     hash: hash_str(&format!("{parent}|{interfaces:?}|{:?}", c.class_flags)),
                     value: Some(short(parent.rsplit('.').next().unwrap_or(&parent).to_string())),
+                    raw: None,
                 });
             }
             Export::DataTableExport(d) => {
-                for (n, row) in d.table.data.iter().enumerate() {
+                // Rows by name (not position: a row added in the middle must not shift the
+                // rest), each split into its fields so changes to different fields of the same
+                // row don't look like a clash; the row itself only says it exists
+                let mut seen: HashMap<String, usize> = HashMap::new();
+                for row in &d.table.data {
                     let row_name = row.name.get_owned_content();
-                    add(format!("row:{path}:{row_name}#{n}"), AssetPart {
-                        kind: "row",
-                        owner: object_name.clone(),
-                        name: row_name,
-                        hash: canonical_hash(&asset, &row.value),
-                        value: None,
-                    });
+                    let count = seen.entry(row_name.to_lowercase()).or_default();
+                    let id = if *count == 0 { row_name.clone() } else { format!("{row_name}#{count}") };
+                    *count += 1;
+                    add(format!("row:{path}:{id}"), AssetPart::new("row", object_name.clone(), row_name.clone(), hash_str("row"), None));
+                    for field in &row.value {
+                        let field_name = prop_key_name(field);
+                        add_property_parts(&asset, &format!("rowf:{path}:{id}:{field_name}"), "field", &object_name,
+                            format!("{row_name}.{}", crate::ue5::friendly_field_name(&field_name)), field, 1, &mut add);
+                    }
                 }
             }
             Export::RawExport(r) => {
@@ -478,6 +515,7 @@ pub fn asset_parts(uasset: Vec<u8>, uexp: Option<Vec<u8>>, version: EngineVersio
                     name: object_name.clone(),
                     hash: hash_bytes(&r.data),
                     value: None,
+                    raw: None,
                 });
             }
             _ => {}
@@ -491,6 +529,7 @@ pub fn asset_parts(uasset: Vec<u8>, uexp: Option<Vec<u8>>, version: EngineVersio
                 name: object_name.clone(),
                 hash: hash_str(&format!("{class}|{}", name_of(&asset, base.template_index))),
                 value: Some(class_short.clone()),
+                raw: None,
             });
         }
 
@@ -498,13 +537,7 @@ pub fn asset_parts(uasset: Vec<u8>, uexp: Option<Vec<u8>>, version: EngineVersio
             let kind = if object_name.starts_with("Default__") { "property" } else { "component" };
             for prop in &normal.properties {
                 let name = prop_key_name(prop);
-                add(format!("prop:{path}:{name}"), AssetPart {
-                    kind,
-                    owner: object_name.clone(),
-                    name,
-                    hash: canonical_hash(&asset, prop),
-                    value: display_value(&asset, prop),
-                });
+                add_property_parts(&asset, &format!("prop:{path}:{name}"), kind, &object_name, name, prop, 0, &mut add);
             }
             if !normal.extras.is_empty() && !matches!(export, Export::FunctionExport(_) | Export::ClassExport(_)) {
                 add(format!("extra:{path}"), AssetPart {
@@ -513,11 +546,47 @@ pub fn asset_parts(uasset: Vec<u8>, uexp: Option<Vec<u8>>, version: EngineVersio
                     name: format!("{object_name} ({class_short} data)"),
                     hash: hash_bytes(&normal.extras),
                     value: None,
+                    raw: None,
                 });
             }
         }
     }
     Ok(parts)
+}
+
+/// Members of a struct property stored member by member (not a native struct such as a
+/// vector, which is stored as one value under the property's own name)
+fn tagged_members(prop: &Property) -> Option<&Vec<Property>> {
+    match prop {
+        Property::StructProperty(p) if !(p.value.len() == 1 && p.value[0].get_name() == p.name) => Some(&p.value),
+        _ => None,
+    }
+}
+
+/// Parts for one property. Struct properties are split into their members (a few levels
+/// deep), so two mods changing different members of one struct don't look like a clash. A
+/// member that isn't stored has its default value, like a property that isn't stored.
+fn add_property_parts(
+    asset: &Asset<Cursor<Vec<u8>>>,
+    key: &str,
+    kind: &'static str,
+    owner: &str,
+    name: String,
+    prop: &Property,
+    depth: usize,
+    add: &mut impl FnMut(String, AssetPart),
+) {
+    if depth < 4 {
+        if let Some(members) = tagged_members(prop) {
+            for member in members {
+                let member_name = prop_key_name(member);
+                add_property_parts(asset, &format!("{key}.{member_name}"), kind, owner,
+                    format!("{name}.{}", crate::ue5::friendly_field_name(&member_name)), member, depth + 1, add);
+            }
+            return;
+        }
+    }
+    add(key.to_string(), AssetPart::new(kind, owner, name, canonical_hash(asset, prop), display_value(asset, prop)));
 }
 
 fn outer_name(asset: &Asset<Cursor<Vec<u8>>>, outer: PackageIndex) -> String {
@@ -527,14 +596,16 @@ fn outer_name(asset: &Asset<Cursor<Vec<u8>>>, outer: PackageIndex) -> String {
 
 /// Split the event graph into one part per event (code from its entry point up to the next
 /// event's), so a mod that changes one event doesn't look like it changed all of them.
-fn add_event_graph_parts(
-    asset: &Asset<Cursor<Vec<u8>>>,
-    index: PackageIndex,
+/// Returns false when the graph couldn't be split (then it's one part)
+pub(crate) fn add_event_graph_parts(
+    resolve: Resolve,
+    versions: CodeVersions,
+    path: &str,
     graph_name: &str,
     code: &[KismetExpression],
     entries: Option<&Vec<(i64, String)>>,
     add: &mut impl FnMut(String, AssetPart),
-) {
+) -> bool {
     let mut starts: Vec<(i64, String)> = entries.cloned().unwrap_or_default();
     starts.sort();
     starts.dedup_by(|a, b| a.0 == b.0);
@@ -548,11 +619,11 @@ fn add_event_graph_parts(
             Some(n) => (n + 1, starts[n].1.clone(), starts[n].0),
             None => (0, "(shared code)".to_string(), 0),
         };
-        let text = rebase_offsets(&canonical(asset, &format!("{ex:?}")), &JUMP_NEEDLES, base);
+        let text = rebase_offsets(&canonical_with(resolve, &format!("{ex:?}")), &JUMP_NEEDLES, base);
         let entry = pieces.entry(key).or_insert_with(|| (name, base, String::new()));
         entry.2.push_str(&text);
         entry.2.push('\n');
-        match expression_size(asset, ex) {
+        match expression_size(versions, ex) {
             Some(size) => offset += size as i64,
             None => {
                 sizes_ok = false;
@@ -560,27 +631,15 @@ fn add_event_graph_parts(
             }
         }
     }
-    let path = name_of(asset, index);
     if !sizes_ok || starts.is_empty() {
         // Can't split it: one part for the whole graph
-        add(format!("graph:{path}"), AssetPart {
-            kind: "event",
-            owner: graph_name.to_string(),
-            name: "(event graph)".to_string(),
-            hash: canonical_hash(asset, code),
-            value: None,
-        });
-        return;
+        add(format!("graph:{path}"), AssetPart::new("event", graph_name, "(event graph)", canonical_hash_with(resolve, code), None));
+        return sizes_ok;
     }
     for (_, (name, _, text)) in pieces {
-        add(format!("graph:{path}:{name}"), AssetPart {
-            kind: "event",
-            owner: graph_name.to_string(),
-            name,
-            hash: hash_str(&text),
-            value: None,
-        });
+        add(format!("graph:{path}:{name}"), AssetPart::new("event", graph_name, name, hash_str(&text), None));
     }
+    true
 }
 
 /// One version of the asset to compare. `files` maps extension (".uasset", ".uexp",
@@ -595,6 +654,14 @@ pub struct VersionParts {
     pub file_hash: Option<String>,
     /// Compared object by object only (the file couldn't be read in detail)
     pub shallow: bool,
+    /// How it was compared when not as a UE4 asset (see AssetVersionInfo::format)
+    pub format: Option<&'static str>,
+}
+
+impl VersionParts {
+    pub fn new(parts: Option<PartMap>, error: Option<String>, file_hash: Option<String>, shallow: bool) -> Self {
+        VersionParts { parts, error, file_hash, shallow, format: None }
+    }
 }
 
 /// Classes whose files the asset reader can't read in detail (and can take seconds and
@@ -612,6 +679,16 @@ fn object_parts(uasset: &[u8], uexp: Option<&[u8]>, version: EngineVersion) -> R
     if let Some(uexp) = uexp {
         combined.extend_from_slice(uexp);
     }
+    let combined = std::sync::Arc::new(combined);
+    // What references point at, so copies whose tables are ordered differently compare equal
+    let refs = {
+        let names = asset.get_name_map().get_ref().get_name_map_index_list().to_vec();
+        let imports = (0..asset.imports.len())
+            .map(|i| format!("{} {}", asset.imports[i].class_name.get_owned_content(), name_of(&asset, PackageIndex::new(-(i as i32) - 1))))
+            .collect();
+        let exports = (0..asset.asset_data.exports.len()).map(|i| name_of(&asset, PackageIndex::new(i as i32 + 1))).collect();
+        std::sync::Arc::new(crate::ue5::RefTables::new(names, imports, exports))
+    };
     let mut parts = PartMap::new();
     for (i, export) in asset.asset_data.exports.iter().enumerate() {
         let base = export.get_base_export();
@@ -620,13 +697,14 @@ fn object_parts(uasset: &[u8], uexp: Option<&[u8]>, version: EngineVersion) -> R
         let start = base.serial_offset.max(0) as usize;
         let end = start.saturating_add(base.serial_size.max(0) as usize);
         let data = combined.get(start..end).unwrap_or(&[]);
-        parts.insert(format!("obj:{path}"), AssetPart {
-            kind: "object",
-            owner: outer_name(&asset, base.outer_index),
-            name: base.object_name.get_owned_content(),
-            hash: hash_bytes(data),
-            value: Some(class.rsplit('.').next().unwrap_or(&class).to_string()),
-        });
+        let mut part = AssetPart::new(
+            "object", outer_name(&asset, base.outer_index), base.object_name.get_owned_content(), hash_bytes(data),
+            Some(class.rsplit('.').next().unwrap_or(&class).to_string()),
+        );
+        if end <= combined.len() {
+            part.raw = Some(std::sync::Arc::new(crate::ue5::RawObject::new(combined.clone(), start, end, refs.clone())));
+        }
+        parts.insert(format!("obj:{path}"), part);
     }
     Ok(parts)
 }
@@ -638,26 +716,37 @@ fn export_classes(uasset: &[u8], uexp: Option<&[u8]>, version: EngineVersion) ->
 
 /// Read one version's parts. `force_shallow` compares object by object (used for every
 /// version of an asset as soon as one of them can only be read that way, so keys match).
-pub fn read_version(input: &VersionInput, version: EngineVersion, force_shallow: bool) -> VersionParts {
-    let main = input.files.get(".uasset").or_else(|| input.files.get(".umap"));
-    let mut whole = Vec::new();
-    let mut exts: Vec<&String> = input.files.keys().collect();
-    exts.sort();
-    for ext in exts {
-        whole.extend_from_slice(ext.as_bytes());
-        whole.extend_from_slice(&input.files[ext]);
+impl VersionInput {
+    fn main(&self) -> Option<&Vec<u8>> {
+        self.files.get(".uasset").or_else(|| self.files.get(".umap"))
     }
-    let file_hash = (!input.files.is_empty()).then(|| hash_bytes(&whole));
+
+    /// Hash of all the asset's files together (equal = byte-for-byte the same asset)
+    fn file_hash(&self) -> Option<String> {
+        let mut whole = Vec::new();
+        let mut exts: Vec<&String> = self.files.keys().collect();
+        exts.sort();
+        for ext in exts {
+            whole.extend_from_slice(ext.as_bytes());
+            whole.extend_from_slice(&self.files[ext]);
+        }
+        (!self.files.is_empty()).then(|| hash_bytes(&whole))
+    }
+}
+
+pub fn read_version(input: &VersionInput, version: EngineVersion, force_shallow: bool) -> VersionParts {
+    let main = input.main();
+    let file_hash = input.file_hash();
     let Some(main) = main else {
-        return VersionParts { parts: None, error: None, file_hash, shallow: false };
+        return VersionParts::new(None, None, file_hash, false);
     };
     let uexp = input.files.get(".uexp").map(|v| v.as_slice());
     // A bug in the asset reader must not take the whole app down
     let shallow = |error: Option<String>| {
         match std::panic::catch_unwind(|| object_parts(main, uexp, version)) {
-            Ok(Ok(parts)) => VersionParts { parts: Some(parts), error, file_hash: file_hash.clone(), shallow: true },
-            Ok(Err(e)) => VersionParts { parts: None, error: Some(format!("{e:#}")), file_hash: file_hash.clone(), shallow: true },
-            Err(_) => VersionParts { parts: None, error: Some("the asset reader crashed on this file".into()), file_hash: file_hash.clone(), shallow: true },
+            Ok(Ok(parts)) => VersionParts::new(Some(parts), error, file_hash.clone(), true),
+            Ok(Err(e)) => VersionParts::new(None, Some(format!("{e:#}")), file_hash.clone(), true),
+            Err(_) => VersionParts::new(None, Some("the asset reader crashed on this file".into()), file_hash.clone(), true),
         }
     };
     if force_shallow {
@@ -669,7 +758,7 @@ pub fn read_version(input: &VersionInput, version: EngineVersion, force_shallow:
     }
     let parsed = std::panic::catch_unwind(|| asset_parts(main.clone(), uexp.map(|d| d.to_vec()), version));
     match parsed {
-        Ok(Ok(parts)) => VersionParts { parts: Some(parts), error: None, file_hash, shallow: false },
+        Ok(Ok(parts)) => VersionParts::new(Some(parts), None, file_hash, false),
         Ok(Err(error)) => shallow(Some(format!("{error:#}"))),
         Err(_) => shallow(Some("the asset reader crashed on this file".into())),
     }
@@ -678,12 +767,54 @@ pub fn read_version(input: &VersionInput, version: EngineVersion, force_shallow:
 /// Read every version of one asset so they can be compared: if any of them can only be
 /// read object by object, all of them are read that way.
 pub fn read_versions(inputs: &[&VersionInput], version: EngineVersion) -> Vec<VersionParts> {
+    if inputs.iter().any(|i| i.main().is_some_and(|m| crate::ue5::is_ue5_package(m))) {
+        return read_versions_ue5(inputs);
+    }
     let first: Vec<VersionParts> = inputs.iter().map(|i| read_version(i, version, false)).collect();
-    if first.iter().any(|v| v.shallow) && first.iter().any(|v| !v.shallow && v.parts.is_some()) {
+    let mut versions = if first.iter().any(|v| v.shallow) && first.iter().any(|v| !v.shallow && v.parts.is_some()) {
         inputs.iter().map(|i| read_version(i, version, true)).collect()
     } else {
         first
+    };
+    let mut maps: Vec<&mut PartMap> = versions.iter_mut().filter_map(|v| v.parts.as_mut()).collect();
+    crate::ue5::unify_raw_parts(&mut maps);
+    versions
+}
+
+/// Unreal Engine 5 files (Rogue Core), read with our own reader. Objects one version
+/// couldn't read in detail are compared as stored bytes in every version.
+fn read_versions_ue5(inputs: &[&VersionInput]) -> Vec<VersionParts> {
+    let packages: Vec<Option<Result<crate::ue5::Package>>> = inputs.iter().map(|input| {
+        input.main().map(|main| {
+            let uexp = input.files.get(".uexp").map(|v| v.as_slice());
+            std::panic::catch_unwind(|| crate::ue5::Package::parse(main, uexp))
+                .unwrap_or_else(|_| Err(anyhow::anyhow!("the asset reader crashed on this file")))
+        })
+    }).collect();
+    let read = |force_raw: &std::collections::HashSet<String>| -> Vec<Option<(PartMap, std::collections::HashSet<String>)>> {
+        packages.iter().map(|p| match p {
+            Some(Ok(pkg)) => std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| crate::ue5::package_parts(pkg, force_raw))).ok(),
+            _ => None,
+        }).collect()
+    };
+    let mut results = read(&Default::default());
+    let failed: std::collections::HashSet<String> = results.iter().flatten().flat_map(|(_, f)| f.iter().cloned()).collect();
+    if !failed.is_empty() {
+        results = read(&failed);
     }
+    let mut versions: Vec<VersionParts> = inputs.iter().zip(packages.iter()).zip(results).map(|((input, package), result)| {
+        let file_hash = input.file_hash();
+        let (parts, error) = match (package, result) {
+            (None, _) => (None, None),
+            (Some(Err(e)), _) => (None, Some(format!("{e:#}"))),
+            (Some(Ok(_)), None) => (None, Some("the asset reader crashed on this file".to_string())),
+            (Some(Ok(_)), Some((parts, _))) => (Some(parts), None),
+        };
+        VersionParts { parts, error, file_hash, shallow: false, format: Some("ue5") }
+    }).collect();
+    let mut maps: Vec<&mut PartMap> = versions.iter_mut().filter_map(|v| v.parts.as_mut()).collect();
+    crate::ue5::unify_raw_parts(&mut maps);
+    versions
 }
 
 fn to_value(part: &AssetPart) -> AssetPartValue {
@@ -741,11 +872,48 @@ pub fn diff_rows(game: Option<&PartMap>, mods: &[(i64, Option<&PartMap>)]) -> Ve
 
 /// Kinds of parts that are plain values (could be copied from one version into another)
 fn is_value_kind(kind: &str) -> bool {
-    matches!(kind, "property" | "component")
+    matches!(kind, "property" | "component" | "field" | "text" | "line")
 }
 
 fn example_name(part: &AssetPart) -> String {
     format!("{}|{}|{}", part.kind, part.owner, part.name)
+}
+
+/// Kinds of parts a mod hardly ever removes on purpose: when the game's version has them and
+/// a mod's copy doesn't, the copy was most likely made for an older version of the game.
+/// (Objects, components and settings are left out: mods do remove those on purpose.)
+fn is_structural_kind(kind: &str) -> bool {
+    matches!(kind, "row" | "function" | "event" | "variable" | "text")
+}
+
+/// "12 row(s)": the row count of a data table read as a whole (Rogue Core)
+fn row_count(value: Option<&String>) -> Option<usize> {
+    value?.strip_suffix(" row(s)")?.parse().ok()
+}
+
+/// What the game's version has that a copy lacks: (how many, a description of each)
+pub fn missing_from_copy(game: &PartMap, copy: &PartMap) -> (usize, Vec<String>) {
+    let mut count = 0;
+    let mut examples = Vec::new();
+    for (key, part) in game {
+        match copy.get(key) {
+            None if is_structural_kind(part.kind) => {
+                count += 1;
+                examples.push(example_name(part));
+            }
+            Some(mine) if part.kind == "object" => {
+                // A data table compared as a whole: fewer rows than the game's
+                if let (Some(theirs), Some(ours)) = (row_count(part.value.as_ref()), row_count(mine.value.as_ref())) {
+                    if theirs > ours {
+                        count += theirs - ours;
+                        examples.push(format!("rows|{}|{}", part.name, theirs - ours));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (count, examples)
 }
 
 /// What each mod changes and how each pair of mods relates. With the game's parts, a mod's
@@ -788,6 +956,11 @@ pub fn summarize(
                     summary.examples.push(example_name(&part));
                 }
             }
+        }
+        if let Some(game) = game {
+            let (missing, examples) = missing_from_copy(game, parts);
+            summary.missing = missing;
+            summary.missing_examples = examples.into_iter().take(EXAMPLES).collect();
         }
         per_mod.insert(*id, summary);
         changes.insert(*id, keys);
@@ -859,7 +1032,7 @@ mod tests {
     use super::*;
 
     fn part(kind: &'static str, name: &str, hash: &str) -> AssetPart {
-        AssetPart { kind, owner: "Default__X_C".into(), name: name.into(), hash: hash.into(), value: None }
+        AssetPart { kind, owner: "Default__X_C".into(), name: name.into(), hash: hash.into(), value: None, raw: None }
     }
 
     #[test]
@@ -933,7 +1106,7 @@ mod tests {
 
     #[test]
     fn rows_only_for_parts_that_differ() {
-        let part = |hash: &str| AssetPart { kind: "property", owner: "Default__X".into(), name: "Rate".into(), hash: hash.into(), value: None };
+        let part = |hash: &str| AssetPart { kind: "property", owner: "Default__X".into(), name: "Rate".into(), hash: hash.into(), value: None, raw: None };
         let mut game = PartMap::new();
         game.insert("prop:a".into(), part("1"));
         game.insert("prop:b".into(), part("1"));
@@ -951,7 +1124,7 @@ mod tests {
 
     #[test]
     fn without_the_game_mods_are_compared_to_each_other() {
-        let part = |hash: &str| AssetPart { kind: "function", owner: "X".into(), name: "F".into(), hash: hash.into(), value: None };
+        let part = |hash: &str| AssetPart { kind: "function", owner: "X".into(), name: "F".into(), hash: hash.into(), value: None, raw: None };
         let mut one = PartMap::new();
         one.insert("fn:a".into(), part("1"));
         one.insert("fn:b".into(), part("1"));

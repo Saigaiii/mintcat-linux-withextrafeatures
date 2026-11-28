@@ -2,7 +2,8 @@ use crate::asset_diff;
 use anyhow::Context;
 use mintcat_integrator_api::{
     AssetVersionInfo, ConflictAssetDiff, ConflictAssetDiffRequest, ConflictAssetSummary,
-    ConflictAssetsSummaryRequest, ConflictCheckModInfo, ModAssetChanges, ModConflict,
+    ConflictAssetsSummaryRequest, ConflictCheckModInfo, ModAssetChanges, ModConflict, ModOutdated,
+    OutdatedCheckRequest, OutdatedFile,
 };
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -319,7 +320,11 @@ fn read_game_files(index: &GameIndex, wanted: &[String]) -> HashMap<String, Vec<
 /// Extensions of the files that make up one asset
 const ASSET_PART_EXTENSIONS: [&str; 5] = [".uasset", ".uexp", ".umap", ".ubulk", ".uptnl"];
 
+/// The files of one compared item: an asset's files, or a text file itself
 fn files_of_asset(base: &str) -> Vec<String> {
+    if crate::text_diff::text_format(base).is_some() {
+        return vec![base.to_string()];
+    }
     ASSET_PART_EXTENSIONS.iter().map(|ext| format!("{base}{ext}")).collect()
 }
 
@@ -340,6 +345,7 @@ fn version_info(v: &asset_diff::VersionParts) -> AssetVersionInfo {
         parts: v.parts.as_ref().map_or(0, |p| p.len()),
         file_hash: v.file_hash.clone(),
         shallow: v.shallow,
+        format: v.format.map(String::from),
     }
 }
 
@@ -388,6 +394,9 @@ fn read_asset_versions(
     base: &str,
     ids: &[i64],
 ) -> (Option<asset_diff::VersionParts>, Vec<(i64, asset_diff::VersionParts)>) {
+    if let Some(format) = crate::text_diff::text_format(base) {
+        return read_text_versions(sources, base, ids, format);
+    }
     let version = EngineVersion::VER_UE4_27;
     let empty = HashMap::new();
     let game_input = sources.game.as_ref().map(|files| asset_input(base, files));
@@ -401,6 +410,34 @@ fn read_asset_versions(
     let mut read = asset_diff::read_versions(&inputs, version).into_iter();
     let game = game_input.as_ref().and_then(|_| read.next());
     let mods = ids.iter().copied().zip(read).collect();
+    (game, mods)
+}
+
+/// A text, config or localization file, compared by its settings, strings or lines
+fn read_text_versions(
+    sources: &AssetSources,
+    path: &str,
+    ids: &[i64],
+    format: crate::text_diff::TextFormat,
+) -> (Option<asset_diff::VersionParts>, Vec<(i64, asset_diff::VersionParts)>) {
+    let game_data = sources.game.as_ref().map(|files| files.get(path));
+    let mod_data: Vec<Option<&Vec<u8>>> = ids.iter().map(|id| sources.mods.get(id).and_then(|f| f.get(path))).collect();
+    let (game, mods) = crate::text_diff::text_versions(
+        format,
+        game_data.flatten().map(|d| d.as_slice()),
+        &mod_data.iter().map(|d| d.map(|d| d.as_slice())).collect::<Vec<_>>(),
+    );
+    let hash = |d: Option<&Vec<u8>>| d.map(|d| asset_diff::hash_bytes(d));
+    let wrap = |v: crate::text_diff::TextVersion, data: Option<&Vec<u8>>| {
+        let mut parts = asset_diff::VersionParts::new(v.parts, v.error, hash(data), false);
+        parts.format = Some(format.name());
+        parts
+    };
+    let game = game_data.map(|d| match (game, d) {
+        (Some(v), Some(d)) => wrap(v, Some(d)),
+        _ => wrap(crate::text_diff::TextVersion { parts: None, error: None }, None),
+    });
+    let mods = ids.iter().copied().zip(mods.into_iter().zip(mod_data).map(|(v, d)| wrap(v, d))).collect();
     (game, mods)
 }
 
@@ -457,6 +494,7 @@ pub fn conflict_assets_summary(request: ConflictAssetsSummaryRequest) -> anyhow:
             entry.found = v.file_hash.is_some();
             entry.error = v.error.clone();
             entry.shallow = v.shallow;
+            entry.format = v.format.map(String::from);
         }
         if timing && one.elapsed().as_millis() > 200 {
             eprintln!("  slow: {base} {:?}", one.elapsed());
@@ -471,6 +509,102 @@ pub fn conflict_assets_summary(request: ConflictAssetsSummaryRequest) -> anyhow:
     }
     if timing {
         eprintln!("  compared at {:?}", started.elapsed());
+    }
+    Ok(out)
+}
+
+/// Items compared per mod at most, and the biggest asset compared (bigger ones are skipped)
+const OUTDATED_ITEMS_PER_MOD: usize = 1500;
+const OUTDATED_MAX_ASSET_BYTES: usize = 48 * 1024 * 1024;
+
+/// The item (asset base, or the text file itself) a mod's file belongs to, if it's compared
+fn compared_item(path: &str) -> Option<String> {
+    if crate::text_diff::text_format(path).is_some() {
+        return Some(path.to_string());
+    }
+    path.strip_suffix(".uasset").or_else(|| path.strip_suffix(".umap")).map(String::from)
+}
+
+/// Compare every game file the mods replace with the game's current version, and report the
+/// copies that lack things the game's version has (rows, functions, events, variables,
+/// strings): such a mod was most likely made for an older version of the game, and while
+/// it's on, what the game added to that file since is gone.
+pub fn check_outdated_copies(request: OutdatedCheckRequest) -> anyhow::Result<Vec<ModOutdated>> {
+    let content_prefix = content_prefix_for_game(request.game_name.as_deref());
+    let Some(index) = request.game_pak_path.as_deref().and_then(game_index) else {
+        return Ok(Vec::new());
+    };
+    let started = std::time::Instant::now();
+    let budget = std::time::Duration::from_secs(
+        std::env::var("MINTCAT_OUTDATED_SECONDS").ok().and_then(|s| s.parse().ok()).unwrap_or(90),
+    );
+    let timing = std::env::var_os("MINTCAT_CONFLICT_TIMING").is_some();
+    let mut out = Vec::new();
+    for mod_info in &request.mods {
+        let Ok(files) = list_mod_files(mod_info, content_prefix) else { continue };
+        let mut items: Vec<String> = files
+            .iter()
+            .filter(|(path, _)| index.entries.contains_key(path))
+            .filter_map(|(path, _)| compared_item(path))
+            .collect();
+        items.sort();
+        items.dedup();
+        if items.is_empty() {
+            continue;
+        }
+        let mut result = ModOutdated { mod_id: mod_info.mod_id, ..Default::default() };
+        if items.len() > OUTDATED_ITEMS_PER_MOD {
+            items.truncate(OUTDATED_ITEMS_PER_MOD);
+            result.incomplete = true;
+        }
+        // What the comparison reads: bulk data (textures, sounds) isn't needed
+        let wanted: HashSet<String> = items.iter().flat_map(|item| files_of_asset(item))
+            .filter(|f| !f.ends_with(".ubulk") && !f.ends_with(".uptnl"))
+            .collect();
+        let picked: Vec<(&String, &FileSource)> = files.iter().filter(|(p, _)| wanted.contains(p)).map(|(p, s)| (p, s)).collect();
+        let mod_files = read_sources(&picked);
+        let wanted: Vec<String> = wanted.into_iter().collect();
+        let sources = AssetSources {
+            mods: HashMap::from([(mod_info.mod_id, mod_files)]),
+            game: Some(read_game_files(&index, &wanted)),
+        };
+        for item in &items {
+            if started.elapsed() > budget {
+                result.incomplete = true;
+                break;
+            }
+            let size: usize = files_of_asset(item).iter()
+                .filter_map(|f| sources.mods[&mod_info.mod_id].get(f).map(|d| d.len()))
+                .sum();
+            if size > OUTDATED_MAX_ASSET_BYTES {
+                result.incomplete = true;
+                continue;
+            }
+            let one = std::time::Instant::now();
+            let (game, versions) = read_asset_versions(&sources, item, &[mod_info.mod_id]);
+            result.checked += 1;
+            if timing && one.elapsed().as_millis() > 200 {
+                eprintln!("  outdated check slow: {item} {:?}", one.elapsed());
+            }
+            let (Some(game), Some((_, copy))) = (game, versions.first()) else { continue };
+            let (Some(game_parts), Some(copy_parts)) = (game.parts.as_ref(), copy.parts.as_ref()) else { continue };
+            let (missing, examples) = asset_diff::missing_from_copy(game_parts, copy_parts);
+            if missing == 0 {
+                continue;
+            }
+            let (per_mod, _) = asset_diff::summarize(Some(game_parts), &[(mod_info.mod_id, Some(copy_parts))]);
+            result.files.push(OutdatedFile {
+                asset_path: item.clone(),
+                missing,
+                missing_examples: examples.into_iter().take(8).collect(),
+                changed: per_mod.get(&mod_info.mod_id).map_or(0, |m| m.changed),
+                format: copy.format.map(String::from),
+            });
+        }
+        out.push(result);
+    }
+    if timing {
+        eprintln!("  outdated check done in {:?}", started.elapsed());
     }
     Ok(out)
 }
@@ -827,6 +961,132 @@ mod tests {
         .unwrap();
         assert!(diff.game.found);
         assert_ne!(diff.mods[&1].file_hash, diff.mods[&2].file_hash);
+    }
+
+    #[test]
+    fn text_files_are_compared_by_content() {
+        let dir = tempfile::tempdir().unwrap();
+        let game = dir.path().join("FSD-WindowsNoEditor.pak");
+        write_pak_with(&game, &[
+            ("FSD/Config/Mod.ini", b"[Settings]\nSpeed=1\nJump=2\n"),
+            ("FSD/Content/Notes.txt", b"one\ntwo\nthree\n"),
+        ]);
+        let a = dir.path().join("a.pak");
+        let b = dir.path().join("b.pak");
+        write_pak_with(&a, &[("FSD/Config/Mod.ini", b"[Settings]\nSpeed=5\nJump=2\n"), ("FSD/Content/Notes.txt", b"ONE\ntwo\nthree\n")]);
+        write_pak_with(&b, &[("FSD/Config/Mod.ini", b"[settings]\nspeed=1\nJump=9\n"), ("FSD/Content/Notes.txt", b"one\ntwo\nTHREE\n")]);
+        let request = |path: &str| mintcat_integrator_api::SharedAssetRef { asset_path: path.into(), mod_ids: vec![1, 2] };
+        let summary = conflict_assets_summary(mintcat_integrator_api::ConflictAssetsSummaryRequest {
+            game_name: None,
+            game_pak_path: game.to_str().map(String::from),
+            mods: vec![info(1, &a), info(2, &b)],
+            assets: vec![request("fsd/config/mod.ini"), request("fsd/content/notes.txt")],
+        }).unwrap();
+        assert_eq!(summary.len(), 2);
+        for s in &summary {
+            assert!(s.in_game, "{}", s.asset_path);
+            let p = &s.pairs[0];
+            // each changes something different: nothing clashes
+            assert_eq!((p.same, p.clash, p.only_a, p.only_b), (0, 0, 1, 1), "{}", s.asset_path);
+            assert!(s.mods.values().all(|m| m.changed == 1 && m.error.is_none()));
+        }
+        assert_eq!(summary[0].mods[&1].format.as_deref(), Some("ini"));
+        assert_eq!(summary[1].mods[&1].format.as_deref(), Some("lines"));
+
+        let diff = conflict_asset_diff(mintcat_integrator_api::ConflictAssetDiffRequest {
+            game_name: None,
+            game_pak_path: game.to_str().map(String::from),
+            asset_path: "FSD/Config/Mod.ini".into(),
+            mods: vec![info(1, &a), info(2, &b)],
+        }).unwrap();
+        assert!(diff.game.found);
+        let keys: Vec<&str> = diff.rows.iter().map(|r| r.key.as_str()).collect();
+        assert_eq!(keys, vec!["ini:settings:jump", "ini:settings:speed"]);
+        assert_eq!(diff.rows[1].mods[&1].as_ref().unwrap().value.as_deref(), Some("5"));
+
+        // A file the game doesn't have: the mods are compared with each other
+        let c = dir.path().join("c.pak");
+        write_pak_with(&c, &[("FSD/Content/Extra.txt", b"x\ny\n")]);
+        let d = dir.path().join("d.pak");
+        write_pak_with(&d, &[("FSD/Content/Extra.txt", b"x\nY\n")]);
+        let summary = conflict_assets_summary(mintcat_integrator_api::ConflictAssetsSummaryRequest {
+            game_name: None,
+            game_pak_path: game.to_str().map(String::from),
+            mods: vec![info(3, &c), info(4, &d)],
+            assets: vec![mintcat_integrator_api::SharedAssetRef { asset_path: "fsd/content/extra.txt".into(), mod_ids: vec![3, 4] }],
+        }).unwrap();
+        assert!(!summary[0].in_game);
+        assert_eq!((summary[0].pairs[0].same, summary[0].pairs[0].clash), (1, 1));
+    }
+
+    #[test]
+    fn outdated_copies_are_found() {
+        let dir = tempfile::tempdir().unwrap();
+        // The game's localization has a string the mod's (older) copy lacks
+        let game = dir.path().join("FSD-WindowsNoEditor.pak");
+        write_pak_with(&game, &[
+            ("FSD/Content/Localization/Game/en/Game.locres", &legacy_locres(&[("UI", "Start", "Start"), ("UI", "NewMode", "New mode")])),
+            ("FSD/Content/Notes.txt", b"a\nb\n"),
+        ]);
+        let old = dir.path().join("old.pak");
+        write_pak_with(&old, &[
+            ("FSD/Content/Localization/Game/en/Game.locres", &legacy_locres(&[("UI", "Start", "Los")])),
+            ("FSD/Content/Notes.txt", b"a\n"),
+            ("FSD/Content/OwnFile.txt", b"x\n"),
+        ]);
+        let current = dir.path().join("current.pak");
+        write_pak_with(&current, &[(
+            "FSD/Content/Localization/Game/en/Game.locres",
+            &legacy_locres(&[("UI", "Start", "Los"), ("UI", "NewMode", "Neu")]),
+        )]);
+        let result = check_outdated_copies(mintcat_integrator_api::OutdatedCheckRequest {
+            game_name: None,
+            game_pak_path: game.to_str().map(String::from),
+            mods: vec![info(1, &old), info(2, &current)],
+        }).unwrap();
+        let by_id: HashMap<i64, &ModOutdated> = result.iter().map(|m| (m.mod_id, m)).collect();
+        // Two game files compared for the old mod (its own file isn't a game file)
+        assert_eq!(by_id[&1].checked, 2);
+        // deleted lines don't count as outdated; the missing string does
+        assert_eq!(by_id[&1].files.len(), 1);
+        let file = &by_id[&1].files[0];
+        assert_eq!(file.asset_path, "fsd/content/localization/game/en/game.locres");
+        assert_eq!(file.missing, 1);
+        assert_eq!(file.missing_examples, vec!["text|UI|NewMode".to_string()]);
+        assert_eq!(file.format.as_deref(), Some("locres"));
+        assert!(by_id[&2].files.is_empty());
+        // Without the game there's nothing to compare with
+        let none = check_outdated_copies(mintcat_integrator_api::OutdatedCheckRequest {
+            game_name: None, game_pak_path: None, mods: vec![info(1, &old)],
+        }).unwrap();
+        assert!(none.is_empty());
+    }
+
+    fn legacy_locres(entries: &[(&str, &str, &str)]) -> Vec<u8> {
+        let fstr = |s: &str| {
+            let mut b = ((s.len() + 1) as i32).to_le_bytes().to_vec();
+            b.extend_from_slice(s.as_bytes());
+            b.push(0);
+            b
+        };
+        let mut namespaces: Vec<(&str, Vec<(&str, &str)>)> = Vec::new();
+        for (ns, k, v) in entries {
+            match namespaces.iter_mut().find(|(n, _)| n == ns) {
+                Some((_, list)) => list.push((k, v)),
+                None => namespaces.push((ns, vec![(k, v)])),
+            }
+        }
+        let mut out = (namespaces.len() as u32).to_le_bytes().to_vec();
+        for (ns, list) in namespaces {
+            out.extend(fstr(ns));
+            out.extend((list.len() as u32).to_le_bytes());
+            for (k, v) in list {
+                out.extend(fstr(k));
+                out.extend(0u32.to_le_bytes());
+                out.extend(fstr(v));
+            }
+        }
+        out
     }
 
     #[test]

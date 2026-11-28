@@ -5,7 +5,7 @@ import {
     Typography,
 } from "antd";
 import {
-    ConflictAsset, ConflictPair, ConflictRating, ConflictService, ModConflictSummary,
+    ConflictAsset, ConflictPair, ConflictRating, ConflictService, isComparableAsset, ModConflictSummary, ModOutdated,
 } from "@/services/ConflictService";
 import {
     assetGroup, GroupCount, modEffect, ModEffect, OUTCOME_COLOR, pairRelation, pairVerdict, PairVerdict,
@@ -195,8 +195,31 @@ function OutcomeTag({asset}: { asset: ConflictAsset }) {
 
 function canCompare(asset: ConflictAsset): boolean {
     return asset.outcome !== 'identical'
-        && (asset.extensions.includes('.uasset') || asset.extensions.includes('.umap'))
+        && isComparableAsset(asset.extensions)
         && ConflictService.getDiffContext() !== null;
+}
+
+/** "kind|owner|name" of a missing part, in words */
+export function describeMissing(example: string): string {
+    const [kind, owner, name] = example.split('|');
+    if (kind === 'rows') return t("conflict.outdated.fewerRows", {count: Number(name), table: owner});
+    const label = t(`conflict.diff.kind.${kind}`, {defaultValue: kind});
+    if (kind === 'text') return `${label} ${owner}/${name}`;
+    return `${label} ${name}`;
+}
+
+/** The used copy of a shared file lacks what the game's current version has */
+function OutdatedTag({count, examples}: { count: number; examples: string[] }) {
+    return (
+        <Tooltip title={<>
+            {t("conflict.outdated.usedCopyHint", {count})}
+            {examples.length > 0 && <div style={{marginTop: 4}}>{examples.map(describeMissing).join(", ")}{count > examples.length ? ", …" : ""}</div>}
+        </>}>
+            <Tag color="purple" style={{marginInlineEnd: 0, fontSize: 11, lineHeight: "16px"}}>
+                {t("conflict.outdated.usedCopy")}
+            </Tag>
+        </Tooltip>
+    );
 }
 
 function AssetList({pair}: { pair: ConflictPair }) {
@@ -214,6 +237,8 @@ function AssetList({pair}: { pair: ConflictPair }) {
                         {asset.extensions.length > 0 &&
                             <Typography.Text type="secondary" style={{fontSize: 11}}>{asset.extensions.join(" ")}</Typography.Text>}
                         <OutcomeTag asset={asset}/>
+                        {(asset.winnerMissing ?? 0) > 0 &&
+                            <OutdatedTag count={asset.winnerMissing!} examples={asset.winnerMissingExamples ?? []}/>}
                         {(lost > 0 || clashes > 0) &&
                             <Typography.Text type="secondary" style={{fontSize: 11}}>
                                 {[
@@ -226,7 +251,10 @@ function AssetList({pair}: { pair: ConflictPair }) {
                             <Button size="small" type="link" style={{padding: 0, height: "auto", fontSize: 12}}
                                     onClick={(e) => {
                                         e.stopPropagation();
-                                        openAssetDiff(asset, pair.winnerId, pair.loserId);
+                                        openAssetDiff({
+                                            compareKey: asset.compareKey,
+                                            path: asset.compareKey !== asset.base ? `${asset.path}${asset.extensions[0] ?? ''}` : asset.path,
+                                        }, pair.winnerId, pair.loserId);
                                     }}>
                                 {t("conflict.action.compare")}
                             </Button>}
@@ -405,6 +433,88 @@ export function ModConflictDetails({modId, embedded = false}: { modId: number; e
     );
 }
 
+/** A mod's copies of game files that are older than the game: what each lacks */
+export function OutdatedDetails({modId, embedded = false}: { modId: number; embedded?: boolean }) {
+    const version = useConflictVersion();
+    const result: ModOutdated | null = useMemo(() => ConflictService.getOutdated(modId),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [modId, version]);
+    if (!result || result.files.length === 0) {
+        return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("conflict.outdated.none")}/>;
+    }
+    const canDiff = ConflictService.getDiffContext()?.mods.some(m => m.mod_id === modId) ?? false;
+    return (
+        <Flex vertical gap={8} style={embedded ? undefined : {width: 560, maxWidth: "90vw"}}>
+            {!embedded && <Typography.Text strong>{name(modId)}</Typography.Text>}
+            <Alert type="warning" showIcon
+                   title={t("conflict.outdated.summary", {count: result.files.length})}
+                   description={t("conflict.outdated.explain")}/>
+            <div style={{maxHeight: embedded ? undefined : "40vh", overflowY: "auto", fontSize: 12, lineHeight: 1.6}}>
+                {result.files.map(file => {
+                    const path = file.assetPath.replace(/^(fsd|roguecore)\/content\//, '');
+                    return (
+                        <Flex key={file.assetPath} vertical style={{padding: "2px 0"}}>
+                            <Flex gap={6} align="center" wrap>
+                                <span style={{fontFamily: "monospace", wordBreak: "break-all"}}>{path}</span>
+                                <Tag color="purple" style={{marginInlineEnd: 0, fontSize: 11, lineHeight: "16px"}}>
+                                    {t("conflict.outdated.lacks", {count: file.missing})}
+                                </Tag>
+                                {canDiff &&
+                                    <Button size="small" type="link" style={{padding: 0, height: "auto", fontSize: 12}}
+                                            onClick={(e) => {
+                                                e.stopPropagation();
+                                                openAssetDiff({compareKey: file.assetPath, path}, modId);
+                                            }}>
+                                        {t("conflict.outdated.compare")}
+                                    </Button>}
+                            </Flex>
+                            <Typography.Text type="secondary" style={{fontSize: 12, paddingLeft: 12}}>
+                                {file.missingExamples.map(describeMissing).join(", ")}{file.missing > file.missingExamples.length ? ", …" : ""}
+                            </Typography.Text>
+                        </Flex>
+                    );
+                })}
+            </div>
+            {result.incomplete &&
+                <Typography.Text type="secondary" style={{fontSize: 12}}>{t("conflict.outdated.incomplete", {checked: result.checked})}</Typography.Text>}
+            <Typography.Text type="secondary" style={{fontSize: 12}}>{t("conflict.outdated.whatToDo")}</Typography.Text>
+            {embedded && ConflictActions.available() &&
+                <div><ActionButtons actions={[{kind: 'reveal', modId}]}/></div>}
+        </Flex>
+    );
+}
+
+/** Mods whose copies of game files are older than the game, for the report */
+function OutdatedSection() {
+    const version = useConflictVersion();
+    const list = useMemo(() => ConflictService.allOutdated(),
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+        [version]);
+    if (list.length === 0) return null;
+    return (
+        <Flex vertical gap={4}>
+            <Typography.Text strong>{t("conflict.outdated.sectionTitle", {count: list.length})}</Typography.Text>
+            <Typography.Text type="secondary" style={{fontSize: 12}}>{t("conflict.outdated.sectionHint")}</Typography.Text>
+            <Collapse size="small" items={list.map(m => ({
+                key: String(m.modId),
+                label: (
+                    <Flex gap={6} align="center" wrap>
+                        <Dot color="#722ed1" size={10}/>
+                        <Typography.Text strong>{name(m.modId)}</Typography.Text>
+                        <Typography.Text type="secondary" style={{fontSize: 12}}>
+                            {t("conflict.outdated.short", {
+                                files: m.files.length,
+                                missing: m.files.reduce((n, f) => n + f.missing, 0),
+                            })}
+                        </Typography.Text>
+                    </Flex>
+                ),
+                children: <OutdatedDetails modId={m.modId} embedded/>,
+            }))}/>
+        </Flex>
+    );
+}
+
 type ReportView = 'mods' | 'pairs';
 
 /**
@@ -431,7 +541,12 @@ export function ConflictReport() {
     }
     const {pairs, modIds, effects} = data;
     if (pairs.length === 0) {
-        return <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("No conflicts detected")}/>;
+        return (
+            <Flex vertical gap={12}>
+                <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("No conflicts detected")}/>
+                <OutdatedSection/>
+            </Flex>
+        );
     }
 
     const needle = search.trim().toLowerCase();
@@ -528,6 +643,7 @@ export function ConflictReport() {
                 {(view === 'mods' ? modItems : pairItems).length === 0
                     ? <Empty image={Empty.PRESENTED_IMAGE_SIMPLE} description={t("conflict.report.empty")}/>
                     : <Collapse size="small" items={view === 'mods' ? modItems : pairItems}/>}
+                <div style={{marginTop: 12}}><OutdatedSection/></div>
             </div>
             <OrderHint/>
         </Flex>
@@ -576,6 +692,7 @@ interface VersionInfo {
     error?: string;
     parts: number;
     shallow?: boolean;
+    format?: string;
 }
 
 interface AssetDiff {
@@ -585,13 +702,31 @@ interface AssetDiff {
     rows: DiffRow[];
 }
 
-type RowResult = 'clash' | 'lost' | 'kept' | 'same';
-const RESULT_RANK: Record<RowResult, number> = {clash: 0, lost: 1, kept: 2, same: 3};
-const RESULT_COLOR: Record<RowResult, string> = {clash: 'red', lost: 'orange', kept: 'blue', same: 'green'};
+/** What to compare: the backend's key (asset base, or a text file's full path) and the path shown */
+export interface DiffTarget {
+    compareKey: string;
+    path: string;
+}
 
-function rowResult(row: DiffRow, winnerId: number, loserId: number, gameKnown: boolean): RowResult {
+type RowResult = 'clash' | 'lost' | 'kept' | 'same' | 'missing' | 'changed' | 'added';
+const RESULT_RANK: Record<RowResult, number> = {clash: 0, missing: 1, lost: 2, changed: 3, added: 4, kept: 5, same: 6};
+const RESULT_COLOR: Record<RowResult, string> = {
+    clash: 'red', lost: 'orange', kept: 'blue', same: 'green', missing: 'purple', changed: 'blue', added: 'cyan',
+};
+
+/** Parts a mod hardly ever removes on purpose (as the backend's is_structural_kind) */
+const STRUCTURAL_KINDS = ['row', 'function', 'event', 'variable', 'text'];
+
+function rowResult(row: DiffRow, winnerId: number, loserId: number | undefined, gameKnown: boolean): RowResult {
     const h = (v: PartValue | null | undefined) => v?.hash ?? null;
     const w = h(row.mods[String(winnerId)]);
+    if (loserId === undefined) {
+        // One mod against the game
+        const g = h(row.game);
+        if (w === g) return 'same';
+        if (w === null) return STRUCTURAL_KINDS.includes(row.kind) ? 'missing' : 'changed';
+        return g === null ? 'added' : 'changed';
+    }
     const l = h(row.mods[String(loserId)]);
     if (gameKnown) {
         const g = h(row.game);
@@ -622,7 +757,16 @@ function cellText(value: PartValue | null | undefined, game: PartValue | null | 
     return t("conflict.diff.changed");
 }
 
-export function AssetDiffView({asset, winnerId, loserId}: { asset: ConflictAsset; winnerId: number; loserId: number }) {
+/** Game parts a mod's copy lacks (rows, functions, events, variables, strings) */
+function missingIn(diff: AssetDiff, modId: number): number {
+    return diff.rows.filter(row => row.game && !row.mods[String(modId)] && STRUCTURAL_KINDS.includes(row.kind)).length;
+}
+
+/**
+ * The part-by-part comparison of one file: of two mods sharing it (the winner's copy is
+ * used), or of one mod's copy against the game's (`loserId` left out)
+ */
+export function AssetDiffView({target, winnerId, loserId}: { target: DiffTarget; winnerId: number; loserId?: number }) {
     const [state, setState] = useState<{ diff: AssetDiff | null; error: string | null }>({diff: null, error: null});
     const [showAll, setShowAll] = useState(false);
     useEffect(() => {
@@ -637,7 +781,7 @@ export function AssetDiffView({asset, winnerId, loserId}: { asset: ConflictAsset
         BackendRuntimeApi.invoke<AssetDiff>('conflict_asset_diff', {
             gameName: context.gameName ?? null,
             gamePakPath: context.gamePakPath ?? null,
-            assetPath: asset.base,
+            assetPath: target.compareKey,
             mods,
         }).then(diff => {
             if (!cancelled) setState({diff, error: null});
@@ -647,14 +791,15 @@ export function AssetDiffView({asset, winnerId, loserId}: { asset: ConflictAsset
         return () => {
             cancelled = true;
         };
-    }, [asset.base, winnerId, loserId]);
+    }, [target.compareKey, winnerId, loserId]);
 
     if (state.error) return <Alert type="error" showIcon title={state.error}/>;
     if (!state.diff) return <Flex gap={8} align="center"><Spin size="small"/>{t("conflict.diff.loading")}</Flex>;
 
     const diff = state.diff;
+    const single = loserId === undefined;
     const gameKnown = diff.game.found && !diff.game.error;
-    const names = {winner: name(winnerId), loser: name(loserId)};
+    const names = {winner: name(winnerId), loser: loserId === undefined ? "" : name(loserId), mod: name(winnerId)};
     const results = diff.rows.map(row => ({row, result: rowResult(row, winnerId, loserId, gameKnown)}))
         .filter(r => r.result !== 'same' || !gameKnown)
         .sort((a, b) => RESULT_RANK[a.result] - RESULT_RANK[b.result]
@@ -664,34 +809,45 @@ export function AssetDiffView({asset, winnerId, loserId}: { asset: ConflictAsset
         const v = row.mods[String(id)]?.hash ?? null;
         return gameKnown ? v !== (row.game?.hash ?? null) : true;
     }).length;
-    const errors = [winnerId, loserId]
-        .map(id => ({id, info: diff.mods[String(id)]}))
-        .filter(x => x.info?.error);
-    const shallow = Object.values(diff.mods).some(m => m.shallow) || diff.game.shallow;
+    const ids = loserId === undefined ? [winnerId] : [winnerId, loserId];
+    const errors = ids.map(id => ({id, info: diff.mods[String(id)]})).filter(x => x.info?.error);
+    const format = Object.values(diff.mods).find(m => m.format)?.format ?? diff.game.format;
+    const shallow = !format && (Object.values(diff.mods).some(m => m.shallow) || diff.game.shallow);
+    const outdated = gameKnown ? ids.map(id => ({id, count: missingIn(diff, id)})).filter(x => x.count > 0) : [];
     const LIMIT = 150;
     const shown = showAll ? results : results.slice(0, LIMIT);
+    const resultLabel = (r: RowResult) => t(`conflict.diff.result.${r}`, names);
 
     return (
         <Flex vertical gap={8}>
             {!diff.game.found && <Alert type="info" showIcon title={t("conflict.diff.notInGame")}/>}
             {diff.game.found && diff.game.error && <Alert type="warning" showIcon title={t("conflict.diff.noGame")}/>}
+            {format && <Alert type="info" showIcon title={t(`conflict.diff.format.${format}`, {defaultValue: ""})}/>}
             {shallow && <Alert type="info" showIcon title={t("conflict.diff.shallow")}/>}
+            {outdated.map(({id, count}) => (
+                <Alert key={`old${id}`} type="warning" showIcon
+                       title={t(id === winnerId && !single ? "conflict.diff.outdatedUsed" : "conflict.diff.outdated", {mod: name(id), count})}/>
+            ))}
             {errors.map(({id, info}) => (
                 <Alert key={id} type="warning" showIcon title={t("conflict.diff.error", {mod: name(id), error: info!.error})}/>
             ))}
-            {gameKnown &&
-                <Typography.Text>
-                    {t("conflict.diff.summary", {...names, winnerCount: changesOf(winnerId), loserCount: changesOf(loserId)})}
-                </Typography.Text>}
-            <Typography.Text strong>
-                {count('lost') + count('clash') === 0
-                    ? t("conflict.diff.noneLost", names)
-                    : count('clash') > 0
-                        ? t("conflict.diff.lostSummaryClash", {...names, count: count('lost') + count('clash'), clash: count('clash')})
-                        : t("conflict.diff.lostSummary", {...names, count: count('lost')})}
-            </Typography.Text>
-            {count('lost') > 0 && count('clash') === 0 &&
-                <Typography.Text type="secondary" style={{fontSize: 12}}>{t("conflict.diff.separateHint", names)}</Typography.Text>}
+            {single
+                ? gameKnown && <Typography.Text strong>{t("conflict.diff.singleSummary", {mod: names.mod, count: changesOf(winnerId)})}</Typography.Text>
+                : <>
+                    {gameKnown &&
+                        <Typography.Text>
+                            {t("conflict.diff.summary", {...names, winnerCount: changesOf(winnerId), loserCount: changesOf(loserId!)})}
+                        </Typography.Text>}
+                    <Typography.Text strong>
+                        {count('lost') + count('clash') === 0
+                            ? t("conflict.diff.noneLost", names)
+                            : count('clash') > 0
+                                ? t("conflict.diff.lostSummaryClash", {...names, count: count('lost') + count('clash'), clash: count('clash')})
+                                : t("conflict.diff.lostSummary", {...names, count: count('lost')})}
+                    </Typography.Text>
+                    {count('lost') > 0 && count('clash') === 0 &&
+                        <Typography.Text type="secondary" style={{fontSize: 12}}>{t("conflict.diff.separateHint", names)}</Typography.Text>}
+                </>}
             <Table<{ row: DiffRow; result: RowResult }>
                 size="small"
                 pagination={false}
@@ -711,9 +867,10 @@ export function AssetDiffView({asset, winnerId, loserId}: { asset: ConflictAsset
                                     </Typography.Text>
                                     {row.name}
                                 </span>
-                                <Typography.Text type="secondary" style={{fontSize: 11, wordBreak: "break-all"}}>
-                                    {ownerLabel(row)}
-                                </Typography.Text>
+                                {ownerLabel(row) &&
+                                    <Typography.Text type="secondary" style={{fontSize: 11, wordBreak: "break-all"}}>
+                                        {ownerLabel(row)}
+                                    </Typography.Text>}
                             </Flex>
                         ),
                     },
@@ -721,29 +878,31 @@ export function AssetDiffView({asset, winnerId, loserId}: { asset: ConflictAsset
                         title: t("conflict.diff.col.game"),
                         key: "game",
                         render: (_: unknown, {row}: { row: DiffRow; result: RowResult }) =>
-                            <span style={{fontSize: 12, wordBreak: "break-all"}}>{cellText(row.game, row.game, false)}</span>,
+                            <span style={{fontSize: 12, wordBreak: "break-all"}}>
+                                {row.game ? row.game.value ?? t("conflict.diff.present") : t("conflict.diff.absent")}
+                            </span>,
                     }] : []),
                     {
-                        title: <span>{names.winner} <Tag color="blue" style={{marginInlineEnd: 0}}>{t("conflict.diff.used")}</Tag></span>,
+                        title: single
+                            ? names.mod
+                            : <span>{names.winner} <Tag color="blue" style={{marginInlineEnd: 0}}>{t("conflict.diff.used")}</Tag></span>,
                         key: "winner",
                         render: (_: unknown, {row}: { row: DiffRow; result: RowResult }) =>
                             <span style={{fontSize: 12, wordBreak: "break-all"}}>{cellText(row.mods[String(winnerId)], row.game, gameKnown)}</span>,
                     },
-                    {
+                    ...(single ? [] : [{
                         title: names.loser,
                         key: "loser",
                         render: (_: unknown, {row}: { row: DiffRow; result: RowResult }) =>
                             <span style={{fontSize: 12, wordBreak: "break-all"}}>{cellText(row.mods[String(loserId)], row.game, gameKnown)}</span>,
-                    },
+                    }]),
                     {
                         title: t("conflict.diff.col.result"),
                         key: "result",
                         width: 130,
                         render: (_: unknown, {result}: { row: DiffRow; result: RowResult }) => (
                             <Tooltip title={t(`conflict.diff.resultHint.${result}`, names)}>
-                                <Tag color={RESULT_COLOR[result]} style={{marginInlineEnd: 0}}>
-                                    {t(`conflict.diff.result.${result}`, names)}
-                                </Tag>
+                                <Tag color={RESULT_COLOR[result]} style={{marginInlineEnd: 0}}>{resultLabel(result)}</Tag>
                             </Tooltip>
                         ),
                     },
@@ -755,19 +914,21 @@ export function AssetDiffView({asset, winnerId, loserId}: { asset: ConflictAsset
     );
 }
 
-/** Open the part-by-part comparison of one shared asset */
-export function openAssetDiff(asset: ConflictAsset, winnerId: number, loserId: number) {
+/** Open the part-by-part comparison of one shared file, or of one mod's copy against the game */
+export function openAssetDiff(target: DiffTarget, winnerId: number, loserId?: number) {
     MessageBox.info({
-        title: t("conflict.diff.title", {asset: asset.path.split('/').pop() ?? asset.path}),
+        title: loserId === undefined
+            ? t("conflict.diff.titleSingle", {asset: target.path.split('/').pop() ?? target.path, mod: name(winnerId)})
+            : t("conflict.diff.title", {asset: target.path.split('/').pop() ?? target.path}),
         icon: null,
         width: 960,
         maskClosable: true,
         content: (
             <Flex vertical gap={4}>
                 <Typography.Text type="secondary" style={{fontSize: 12, fontFamily: "monospace", wordBreak: "break-all"}}>
-                    {asset.path}
+                    {target.path}
                 </Typography.Text>
-                <AssetDiffView asset={asset} winnerId={winnerId} loserId={loserId}/>
+                <AssetDiffView target={target} winnerId={winnerId} loserId={loserId}/>
             </Flex>
         ),
     });

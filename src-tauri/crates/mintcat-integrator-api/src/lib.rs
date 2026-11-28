@@ -196,6 +196,10 @@ pub struct AssetVersionInfo {
     /// Compared object by object only (no property detail)
     #[serde(default)]
     pub shallow: bool,
+    /// How the file was compared when not as a UE4 asset: "ue5" (Rogue Core: code, variables
+    /// and objects), "ini", "json", "locres" (strings by key) or "lines"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 /// Summarize, for many shared assets at once, what each mod changes compared to the game
@@ -207,6 +211,42 @@ pub struct ConflictAssetsSummaryRequest {
     pub game_pak_path: Option<String>,
     pub mods: Vec<ConflictCheckModInfo>,
     pub assets: Vec<SharedAssetRef>,
+}
+
+/// Compare every game file the given mods replace with the game's current version
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutdatedCheckRequest {
+    pub game_name: Option<String>,
+    #[serde(default)]
+    pub game_pak_path: Option<String>,
+    pub mods: Vec<ConflictCheckModInfo>,
+}
+
+/// A game file a mod replaces with a copy lacking things the current game version has
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OutdatedFile {
+    /// Normalized path without extension (text files: with it)
+    pub asset_path: String,
+    pub missing: usize,
+    /// "kind|owner|name" of a few missing things
+    pub missing_examples: Vec<String>,
+    /// Parts that differ from the game in total (the mod's changes included)
+    pub changed: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModOutdated {
+    pub mod_id: i64,
+    /// Game files the mod replaces that were compared
+    pub checked: usize,
+    /// Not all of them were compared (too many, too big, or out of time)
+    pub incomplete: bool,
+    pub files: Vec<OutdatedFile>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -231,9 +271,19 @@ pub struct ModAssetChanges {
     pub kinds: std::collections::BTreeMap<String, usize>,
     /// Names of a few changed parts, for a quick description
     pub examples: Vec<String>,
+    /// Things the game's version has that this copy lacks (table rows, functions, events,
+    /// variables, translated strings): the copy may be made for an older game version
+    #[serde(default)]
+    pub missing: usize,
+    #[serde(default)]
+    pub missing_examples: Vec<String>,
     /// Compared object by object only (no property detail)
     #[serde(default)]
     pub shallow: bool,
+    /// How the file was compared when not as a UE4 asset: "ue5" (Rogue Core: code, variables
+    /// and objects), "ini", "json", "locres" (strings by key) or "lines"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub format: Option<String>,
 }
 
 /// How two mods' versions of one asset relate

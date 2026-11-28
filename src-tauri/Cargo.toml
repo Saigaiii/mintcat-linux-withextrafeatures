@@ -12,12 +12,18 @@ members = [
     "crates/mintcat-integrator-core",
     "crates/mintcat-integrator-ffi",
     "crates/oodle_loader",
+    "crates/unreal_asset_kismet",
 ]
 
 # repak's Oodle loader saved the downloaded Oodle library next to the program, which an
 # AppImage can't write to: our copy also uses MINTCAT's data folder (crates/oodle_loader)
 [patch."https://github.com/trumank/repak"]
 oodle_loader = { path = "crates/oodle_loader" }
+
+# The blueprint code reader only knew Unreal Engine 4's cast codes; our copy also reads UE5's
+# (Rogue Core), for the conflict checker (crates/unreal_asset_kismet)
+[patch."https://github.com/trumank/unrealmodding"]
+unreal_asset_kismet = { path = "crates/unreal_asset_kismet" }
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 

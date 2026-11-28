@@ -7,6 +7,8 @@ pub mod drg;
 pub mod drgrc;
 pub mod installer;
 pub mod progress;
+pub mod text_diff;
+pub mod ue5;
 pub mod uasset_utils;
 pub mod validation;
 pub use common::audio_pak::{
@@ -18,7 +20,7 @@ pub use common::mod_bundle_writer::ModBundleWriter;
 pub use common::unpacked_mod::UnpackedMod;
 pub use conflict::{
     check_mod_conflicts, check_mod_conflicts_from_json, check_mod_conflicts_with_game,
-    conflict_asset_diff, conflict_assets_summary,
+    check_outdated_copies, conflict_asset_diff, conflict_assets_summary,
 };
 pub use drg::installation::{DRGInstallation, DRGInstallationType};
 pub use drgrc::installation::RcInstallation;

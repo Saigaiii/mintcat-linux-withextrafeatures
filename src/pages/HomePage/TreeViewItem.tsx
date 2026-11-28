@@ -7,6 +7,7 @@ import {BgColorsOutlined, CloseCircleFilled, CloudDownloadOutlined, DisconnectOu
 import {ModListAppearance, readableTextOn} from "@/services/ModListAppearance";
 import {
     ClockCircleOutlined,
+    HistoryOutlined,
     DeleteOutlined,
     DragOutlined,
     EditOutlined,
@@ -44,7 +45,7 @@ import type {CompleteModData} from "@/storage/dao/ModDAO";
 import {TimeUtils} from "@/utils/TimeUtils.ts";
 import type {FolderInfo} from "./TreeView";
 import {ConflictService, type ModConflictSummary} from "@/services/ConflictService";
-import {ModConflictDetails} from "@/components/ConflictDetails";
+import {ModConflictDetails, OutdatedDetails} from "@/components/ConflictDetails";
 import {SUMMARY_COLOR} from "@/services/ConflictInsights";
 import {TreeViewConverter} from "./TreeViewConverter";
 import {useInstallOrder, useShowLocalPaths} from "@/services/ListDisplay";
@@ -69,6 +70,11 @@ const versionSwitchLocks = new Map<number, { isProcessing: boolean; currentVersi
 /** Number of mods this one shares files with (null if none); `_version` as for summarizeConflicts */
 function conflictCountAt(modId: number, _version: number): number | null {
     return ConflictService.getConflict(modId)?.conflictingMods.length ?? null;
+}
+
+/** Game files whose copies in this mod are older than the game (null if none); `_version` as below */
+function outdatedAt(modId: number, _version: number) {
+    return ConflictService.getOutdated(modId);
 }
 
 /** Conflict summary for a row; `_version` makes conflict data changes a compiler dependency */
@@ -889,6 +895,8 @@ function ModTreeViewWarring({nodeData, onLocate}: { nodeData: any; onLocate?: ()
         : 'harmless';
     const conflictColor: Record<ModConflictSummary, string> = SUMMARY_COLOR;
 
+    const outdated = outdatedAt(nodeData.modId, conflictVersion);
+
     // 生成冲突提示信息
     const conflictModCount = conflictCountAt(nodeData.modId, conflictVersion);
     const getConflictTooltip = () => {
@@ -918,6 +926,30 @@ function ModTreeViewWarring({nodeData, onLocate}: { nodeData: any; onLocate?: ()
                                       onClick={(e) => e.stopPropagation()}
                                       onMouseDown={(e) => e.stopPropagation()}>
                                     <WarningOutlined/>
+                                </span>
+                    </Tooltip>
+                </Popover>
+            }
+
+            {
+                outdated &&
+                <Popover trigger="click"
+                         placement="bottomLeft"
+                         destroyOnHidden
+                         title={t("conflict.outdated.popoverTitle")}
+                         content={
+                             <div onClick={(e) => e.stopPropagation()}
+                                  onDoubleClick={(e) => e.stopPropagation()}
+                                  onMouseDown={(e) => e.stopPropagation()}
+                                  onContextMenu={(e) => e.stopPropagation()}>
+                                 <OutdatedDetails modId={nodeData.modId}/>
+                             </div>
+                         }>
+                    <Tooltip title={`${t("conflict.outdated.icon", {count: outdated.files.length})} — ${t("conflict.clickForDetails")}`}>
+                                <span style={{color: "#722ed1", marginRight: "4px", cursor: "pointer"}}
+                                      onClick={(e) => e.stopPropagation()}
+                                      onMouseDown={(e) => e.stopPropagation()}>
+                                    <HistoryOutlined/>
                                 </span>
                     </Tooltip>
                 </Popover>
