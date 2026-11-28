@@ -9,7 +9,7 @@ import {FolderAddOutlined} from "@ant-design/icons";
 import {askNewFolder} from "@/dialogs/NewFolderPrompt";
 import {appDataDir, join} from "@tauri-apps/api/path";
 import {mkdir} from "@tauri-apps/plugin-fs";
-import {RepositoryApi, RepositoryFile, RepositoryStore, safeModFileName} from "@/apis/repositories";
+import {RepositoryApi, RepositoryFile, RepositoryStore, safeFolderName, safeModFileName} from "@/apis/repositories";
 import type {RepositoryResultData, SearchResultItem} from "@/apis/search";
 import {DownloadApi} from "@/apis/DownloadApi";
 import {MessageBox} from "@/components/MessageBox";
@@ -229,7 +229,13 @@ export async function addRepositoryMod(item: SearchResultItem, onlyFileUrl?: str
     }
 
     // ~/.local/share/com.mint.cat/repository-mods/<repo>/<post>/<file>
-    const baseDir = await join(await appDataDir(), "repository-mods", repo.id, raw.slug);
+    const repoDir = safeFolderName(repo.id);
+    const postDir = safeFolderName(raw.slug);
+    if (!repoDir || !postDir) {
+        message.error(t("repo.downloadFailed", {name: raw.slug, reason: "invalid post name"}));
+        return false;
+    }
+    const baseDir = await join(await appDataDir(), "repository-mods", repoDir, postDir);
     const usedNames = new Map<string, number>();
     const downloaded: string[] = [];
 

@@ -1857,5 +1857,6 @@
 	"missingLocal.downloadedAgain": "已从 Pak Hub 重新下载 {{name}}",
 	"missingLocal.downloadedNewer": "已从 Pak Hub 下载 {{name}}。你原有的上传已不存在，因此这是最新的一个",
 	"missingLocal.downloadGone": "{{name}} 已不在其 Pak Hub 帖子中",
-	"missingLocal.downloadFailed": "无法下载 {{name}}：{{reason}}"
+	"missingLocal.downloadFailed": "无法下载 {{name}}：{{reason}}",
+	"repoUpdate.fileInUse": "列表中的 {{name}} 已在使用该文件"
 }

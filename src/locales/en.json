@@ -1860,5 +1860,6 @@
     "missingLocal.downloadedAgain": "Downloaded {{name}} again from Pak Hub",
     "missingLocal.downloadedNewer": "Downloaded {{name}} from Pak Hub. The upload you had is gone, so this is the newest one",
     "missingLocal.downloadGone": "{{name}} is no longer in its Pak Hub post",
-    "missingLocal.downloadFailed": "Couldn't download {{name}}: {{reason}}"
+    "missingLocal.downloadFailed": "Couldn't download {{name}}: {{reason}}",
+    "repoUpdate.fileInUse": "{{name}} in your list already uses that file"
 }

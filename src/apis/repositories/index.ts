@@ -97,6 +97,17 @@ export function safeModFileName(filename: string): string | null {
     return /\.(pak|zip)$/i.test(cleaned) ? cleaned : null;
 }
 
+/**
+ * A post's slug or a site's id as a folder name under MINTCAT's download folder: letters,
+ * digits, dots, dashes and underscores only (never "..", slashes or anything that could leave
+ * that folder). Pak Hub slugs look like "removes-ambient-dust-ay4qq4lysrhk".
+ */
+export function safeFolderName(value: string): string | null {
+    const v = (value ?? "").trim();
+    if (!v || v.length > 200 || !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(v) || v.includes("..")) return null;
+    return v;
+}
+
 async function fetchJson(url: string): Promise<any> {
     return await invoke('fetch_repository_json', {url});
 }

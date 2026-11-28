@@ -16,7 +16,9 @@ import {
     ModRepository,
     RepositoryApi,
     RepositoryFile,
+    type RepositoryModDetail,
     RepositoryStore,
+    safeFolderName,
     safeModFileName,
 } from "@/apis/repositories";
 import {DownloadApi} from "@/apis/DownloadApi";
@@ -493,10 +495,20 @@ export const RepositoryUpdates = {
      */
     async apply(mod: CompleteModData, link: RepositoryLink, upload: RepositoryFile, why: 'update' | 'missing' = 'update'): Promise<void> {
         const name = safeModFileName(upload.filename);
-        if (!name || mod.modId == null) throw new Error("invalid file");
-        const dir = await join(await appDataDir(), "repository-mods", link.repoId, link.slug);
-        await mkdir(dir, {recursive: true});
+        const repoDir = safeFolderName(link.repoId);
+        const postDir = safeFolderName(link.slug);
+        if (!name || !repoDir || !postDir || mod.modId == null) throw new Error("invalid file");
+        const dir = await join(await appDataDir(), "repository-mods", repoDir, postDir);
         const target = await join(dir, name);
+        // Another mod already uses that file (two list entries can't share one): by its link, or
+        // by the file it was updated to
+        const modsApi = await StorageAPI.getMods();
+        const other = await modsApi.getModByUrl(target)
+            ?? (await modsApi.getAllCompleteModData()).find(m => m.modId !== mod.modId && modPath(m) === target);
+        if (other && other.modId !== mod.modId) {
+            throw new Error(t("repoUpdate.fileInUse", {name: other.displayName || name}));
+        }
+        await mkdir(dir, {recursive: true});
         const temp = `${target}.download`;
         if (await exists(temp)) await remove(temp);
         // Download next to the target first, so a failed download never breaks the current file
@@ -504,7 +516,6 @@ export const RepositoryUpdates = {
         await rename(temp, target);
 
         const info = await stat(target);
-        const modsApi = await StorageAPI.getMods();
         const previousPath = modPath(mod);
         const changes: { url: string; displayName?: string } = {url: target};
         // A name that was just the old file name follows the new file name
@@ -535,12 +546,20 @@ export const RepositoryUpdates = {
      * upload from the post again, the one it had when that is still there, else the newest of
      * that file. Downloads into MintCat's data folder and points the mod at it.
      */
-    async downloadAgain(mod: CompleteModData): Promise<{ status: 'ok'; newer: boolean } | { status: 'notLinked' | 'gone' }> {
+    async downloadAgain(mod: CompleteModData, posts?: Map<string, Promise<RepositoryModDetail>>)
+        : Promise<{ status: 'ok'; newer: boolean } | { status: 'notLinked' | 'gone' }> {
         const link = await this.getLink(mod);
         if (!link) return {status: 'notLinked'};
         const repo = await RepositoryStore.get(link.repoId);
         if (!repo) throw new Error(t("repo.notFound"));
-        const detail = await RepositoryApi.getMod(repo, link.slug);
+        // Several mods from one post (an import): the post is read once
+        const key = `${repo.id}/${link.slug}`;
+        let post = posts?.get(key);
+        if (!post) {
+            post = RepositoryApi.getMod(repo, link.slug);
+            posts?.set(key, post);
+        }
+        const detail = await post;
         const uploads = matchingUploads(detail.files, link.filename, link.sizeBytes);
         if (uploads.length === 0) return {status: 'gone'};
         const same = uploads.find(u => !!link.postedAt && u.postedAt === link.postedAt)

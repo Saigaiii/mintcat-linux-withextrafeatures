@@ -27,7 +27,8 @@ export interface MissingLocalModsDialogProps {
 export function MissingLocalModsDialog({mods, onClose, onRescan, onLocate, onDownload, onClear}: MissingLocalModsDialogProps) {
     const [list, setList] = useState<MissingLocalMod[]>([]);
     const [keep, setKeep] = useState<Set<number>>(new Set());
-    const [busy, setBusy] = useState<"" | "scan" | "clear" | number>("");
+    /** What runs: a check, removing, or one mod's download / locate (nothing else can start meanwhile) */
+    const [busy, setBusy] = useState<"" | "scan" | "clear" | `download:${number}` | `locate:${number}`>("");
 
     useEffect(() => {
         if (mods) {
@@ -36,14 +37,15 @@ export function MissingLocalModsDialog({mods, onClose, onRescan, onLocate, onDow
         }
     }, [mods]);
 
-    const rescan = async () => {
+    /** quiet: after Locate or Download again, which say how that went themselves */
+    const rescan = async (quiet = false) => {
         setBusy("scan");
         try {
             const next = await onRescan();
             setList(next);
             setKeep(prev => new Set([...prev].filter(id => next.some(m => m.modId === id))));
             if (next.length === 0) {
-                message.success(t("missingLocal.allBack"));
+                if (!quiet) message.success(t("missingLocal.allBack"));
                 onClose();
             }
         } catch (e) {
@@ -55,23 +57,23 @@ export function MissingLocalModsDialog({mods, onClose, onRescan, onLocate, onDow
     };
 
     const locate = async (modId: number) => {
-        setBusy(modId);
+        setBusy(`locate:${modId}`);
         try {
             await onLocate(modId);
         } finally {
             setBusy("");
         }
-        await rescan();
+        await rescan(true);
     };
 
     const download = async (modId: number) => {
-        setBusy(modId);
+        setBusy(`download:${modId}`);
         try {
             await onDownload(modId);
         } finally {
             setBusy("");
         }
-        await rescan();
+        await rescan(true);
     };
 
     const picked = list.filter(m => !keep.has(m.modId));
@@ -152,14 +154,14 @@ export function MissingLocalModsDialog({mods, onClose, onRescan, onLocate, onDow
                                 <Flex vertical gap={4}>
                                     {mod.pakHub &&
                                         <Tooltip title={t("missingLocal.downloadAgainTip", {site: mod.pakHub})}>
-                                            <Button size="small" icon={<CloudDownloadOutlined/>} loading={busy === mod.modId}
-                                                    disabled={!!busy && busy !== mod.modId}
+                                            <Button size="small" icon={<CloudDownloadOutlined/>} loading={busy === `download:${mod.modId}`}
+                                                    disabled={!!busy && busy !== `download:${mod.modId}`}
                                                     onClick={() => void download(mod.modId)}>
                                                 {t("missingLocal.downloadAgain")}
                                             </Button>
                                         </Tooltip>}
-                                    <Button size="small" icon={<FileSearchOutlined/>} loading={busy === mod.modId && !mod.pakHub}
-                                            disabled={!!busy && busy !== mod.modId}
+                                    <Button size="small" icon={<FileSearchOutlined/>} loading={busy === `locate:${mod.modId}`}
+                                            disabled={!!busy && busy !== `locate:${mod.modId}`}
                                             onClick={() => void locate(mod.modId)}>
                                         {t("missingLocal.locate")}
                                     </Button>

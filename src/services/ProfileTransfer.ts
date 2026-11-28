@@ -26,7 +26,11 @@ import type {ProfileData, ProfileFolderData} from "@/storage/dao/ProfileDAO";
 import type {CompleteModData} from "@/storage/dao/ModDAO";
 import type {ModInfo} from "@/apis/modio/ModInfo";
 import {RepositoryUpdates, type RepositoryLink} from "@/services/RepositoryUpdates";
-import {normalizeRepositoryUrl, RepositoryStore, SUGGESTED_REPOSITORIES, type ModRepository, type RepositoryGame} from "@/apis/repositories";
+import {
+    normalizeRepositoryUrl, RepositoryStore, safeFolderName, SUGGESTED_REPOSITORIES,
+    type ModRepository, type RepositoryGame, type RepositoryModDetail,
+} from "@/apis/repositories";
+import {asyncPoolAll} from "@/utils/AsyncPool";
 
 export const PROFILE_FILE_FORMAT = "mintcat-profile";
 export const PROFILE_FILE_VERSION = 1;
@@ -280,7 +284,9 @@ export function parsePortableProfile(text: string): PortableProfile {
             }
             if (isLocalSource(mod.source)) {
                 const hub = m.pakHub;
-                if (hub && typeof hub.repoId === "string" && typeof hub.slug === "string" && typeof hub.filename === "string" && hub.repoId) {
+                // the post's name becomes a folder name when downloading: only plain names
+                if (hub && typeof hub.repoId === "string" && typeof hub.slug === "string" && typeof hub.filename === "string" && hub.repoId
+                    && safeFolderName(hub.slug) && isModFileName(hub.filename)) {
                     mod.pakHub = {
                         repoId: str(hub.repoId, 200), slug: str(hub.slug, 300), filename: str(hub.filename, 300),
                         ...(typeof hub.postedAt === "string" ? {postedAt: str(hub.postedAt, 64)} : {}),
@@ -606,8 +612,8 @@ export interface ImportAdders {
     linkPakHub(modId: number, link: RepositoryLink): Promise<void>;
     /** Add a site to this computer's mod sites; its id */
     addSite(site: ImportSite): Promise<string>;
-    /** Download a linked local mod's file again */
-    downloadAgain(modId: number): Promise<{ status: 'ok'; newer: boolean } | { status: 'notLinked' | 'gone' }>;
+    /** Download a linked local mod's file again (`posts`: posts already read in this import) */
+    downloadAgain(modId: number, posts: Map<string, Promise<RepositoryModDetail>>): Promise<{ status: 'ok'; newer: boolean } | { status: 'notLinked' | 'gone' }>;
 }
 
 export const defaultAdders: ImportAdders = {
@@ -635,10 +641,10 @@ export const defaultAdders: ImportAdders = {
             throw e;
         }
     },
-    async downloadAgain(modId) {
+    async downloadAgain(modId, posts) {
         const mod = await (await StorageAPI.getMods()).getCompleteModData(modId);
         if (!mod) return {status: 'notLinked'};
-        return RepositoryUpdates.downloadAgain(mod);
+        return RepositoryUpdates.downloadAgain(mod, posts);
     },
 };
 
@@ -830,6 +836,54 @@ export async function runProfileImport(
         return modId;
     };
 
+    /** Pak Hub mods to download once the list is made, 3 at a time */
+    type Download = { modId: number; fileName: string; slug?: string };
+    const downloads: Download[] = [];
+    const steps = plan.items.length + plan.items.filter(i => i.state === "download").length;
+    /** Not downloaded: listed; kept as missing (to download or locate later) or left out */
+    const notDownloaded = async (d: Download, reason: string | null) => {
+        if (reason !== null) {
+            result.downloadFailed.push({item: d.fileName, reason});
+            await logActivity('error', t("repo.downloadFailed", {name: d.fileName, reason}), d.slug, 'import');
+        }
+        if (options.addMissing) {
+            result.missingAdded.push(d.fileName);
+        } else {
+            await profiles.removeModFromProfile(profile.id!, d.modId);
+            result.skipped.push(d.fileName);
+        }
+    };
+    const runDownloads = async () => {
+        const posts = new Map<string, Promise<RepositoryModDetail>>();
+        let started = 0;
+        await asyncPoolAll(downloads, async (d) => {
+            // stopped: the rest stay missing (Download again in Clear missing local mods)
+            if (shouldStop()) {
+                result.stopped = true;
+                await notDownloaded(d, null);
+                return;
+            }
+            onProgress(plan.items.length + started++, steps, t("profileTransfer.downloading", {name: d.fileName}));
+            try {
+                const r = await adders.downloadAgain(d.modId, posts);
+                if (r.status !== "ok") throw new Error(t(r.status === "gone" ? "profileTransfer.pakHubGone" : "profileTransfer.pakHubNoLink"));
+                result.downloaded.push(r.newer ? t("profileTransfer.newerUpload", {name: d.fileName}) : d.fileName);
+                result.added++;
+            } catch (e) {
+                await notDownloaded(d, e instanceof Error ? e.message : String(e));
+            }
+        }, 3);
+    };
+    /** After the list: the downloads (none when stopped: those stay missing), then the summary */
+    const endRun = async (): Promise<ProfileImportResult> => {
+        if (result.stopped) {
+            for (const d of downloads) await notDownloaded(d, null);
+        } else {
+            await runDownloads();
+        }
+        return finish();
+    };
+
     let lastError = "";
     let sameErrors = 0;
     const noteError = (reason: string): boolean => {
@@ -849,7 +903,7 @@ export async function runProfileImport(
         const label = item.state === "online" || item.state === "known"
             ? (mod.name || mod.url.replace(/^https?:\/\/(www\.)?/, ""))
             : (mod.file?.name || fileNameOf(mod.url));
-        onProgress(done, total, label);
+        onProgress(done, steps, label);
         try {
             const folderId = folderFor(mod);
             if (item.notModFile) {
@@ -894,7 +948,7 @@ export async function runProfileImport(
                     }
                     if (r.status === "error" && r.error && isRateLimited(r.error) && attempt < MAX_RETRIES) {
                         attempt++;
-                        onProgress(done, total, t("mintImport.waiting"));
+                        onProgress(done, steps, t("mintImport.waiting"));
                         await sleep(20000 * attempt);
                         continue;
                     }
@@ -911,7 +965,7 @@ export async function runProfileImport(
                         await logActivity('error', t("mintImport.failed", {reason: r.error ?? ""}), mod.url, 'import');
                         if (noteError(r.error ?? "")) {
                             result.stopped = true;
-                            return finish();
+                            return endRun();
                         }
                     } else {
                         result.brokenLinks.push(mod.url);
@@ -942,25 +996,17 @@ export async function runProfileImport(
                 continue;
             }
             if (item.state === "download") {
-                // In the list (as missing) first, so the download has a mod to point at
+                // In the list (as missing) now, so it keeps its place; downloaded after the rest
                 const modId = await addAsMissing(mod, fileName, folderId);
                 if (modId == null) {
                     result.skipped.push(fileName);
                     continue;
                 }
-                onProgress(done, total, t("profileTransfer.downloading", {name: fileName}));
                 try {
                     await keepPakHub(modId, item, true);
-                    const r = await adders.downloadAgain(modId);
-                    if (r.status !== "ok") throw new Error(t(r.status === "gone" ? "profileTransfer.pakHubGone" : "profileTransfer.pakHubNoLink"));
-                    result.downloaded.push(r.newer ? t("profileTransfer.newerUpload", {name: fileName}) : fileName);
-                    result.added++;
+                    downloads.push({modId, fileName, slug: mod.pakHub?.slug});
                 } catch (e) {
-                    const reason = e instanceof Error ? e.message : String(e);
-                    result.downloadFailed.push({item: fileName, reason});
-                    await logActivity('error', t("repo.downloadFailed", {name: fileName, reason}), mod.pakHub?.slug, 'import');
-                    if (options.addMissing) result.missingAdded.push(fileName);
-                    else await profiles.removeModFromProfile(profile.id!, modId);
+                    await notDownloaded({modId, fileName, slug: mod.pakHub?.slug}, e instanceof Error ? e.message : String(e));
                 }
                 continue;
             }
@@ -981,10 +1027,10 @@ export async function runProfileImport(
             await logActivity('error', t("mintImport.failed", {reason}), mod.url, 'import');
         }
     }
-    return finish();
+    return endRun();
 
     async function finish(): Promise<ProfileImportResult> {
-        onProgress(total, total, "");
+        onProgress(steps, steps, "");
         await logActivity(result.failed.length + result.brokenLinks.length + result.skipped.length > 0 ? 'warning' : 'success',
             t("profileTransfer.summary", {
                 name, added: result.added, linked: result.linked,
