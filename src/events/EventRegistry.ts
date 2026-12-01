@@ -95,6 +95,8 @@ export interface EventPayloads {
     subscribedFolders?: Record<string, number>;
     /** Folders made in the window (negative ids in groupId/the maps); created before adding */
     newFolders?: { id: number; name: string; parentId: number }[];
+    /** Where in their folder the added mods go (default: at its end) */
+    position?: import("@/dialogs/AddModDialog/AddPosition").AddPosition;
   };
 
   /** 添加模组对话框关闭 */

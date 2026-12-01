@@ -1,5 +1,6 @@
 import { StorageAPI } from "@/storage";
 import type { ProfileFolderData } from "@/storage/dao/ProfileDAO";
+import { modsByFolder, type ListedMod } from "@/dialogs/AddModDialog/AddPosition";
 
 export type LabeledFolder = ProfileFolderData & { id: number; label: string };
 
@@ -47,6 +48,23 @@ export class DialogProfileService {
     /** The active profile's folders in mod-list order, with path labels */
     public async getActiveProfileFolderChoices(): Promise<LabeledFolder[]> {
         return foldersInTreeOrder(await this.getActiveProfileFolders());
+    }
+
+    /**
+     * The active profile's mods by folder, in list order with their install positions (for the
+     * Add Mod window's "where in the folder" choice)
+     */
+    public async getActiveProfileModsByFolder(): Promise<Map<number, ListedMod[]>> {
+        const profiles = await StorageAPI.getProfiles();
+        const profile = await profiles.getActiveProfile();
+        if (!profile?.id) return new Map();
+        const [folders, entries, mods] = await Promise.all([
+            profiles.getProfileFolders(profile.id),
+            profiles.getProfileMods(profile.id),
+            StorageAPI.getMods().then(m => m.getAllMods()),
+        ]);
+        const names = new Map(mods.map(m => [m.modId, m.displayName || m.originalName || m.url || ""]));
+        return modsByFolder(foldersInTreeOrder(folders), entries, id => names.get(id) || `#${id}`);
     }
 
     /**

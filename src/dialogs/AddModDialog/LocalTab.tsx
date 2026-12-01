@@ -290,12 +290,12 @@ export const LocalTab = React.forwardRef(({paths, revision, folders}: {
             <Form.Item label={`${t("Selected Files")} ${fileList.length}`}>
                 <div className={"app-drag-list"}
                      style={{
-                         height: window.innerHeight - 440,
+                         height: window.innerHeight - 575,
                      }}>
                     <List size={"small"}
                           dataSource={fileList}
                           style={{
-                              height: window.innerHeight - 440,
+                              height: window.innerHeight - 575,
                           }}
                           renderItem={item => (
                               <List.Item className={"app-drag-list-item"}>

@@ -593,6 +593,38 @@ export class ProfileDAO {
         await db.delete(profileFolders).where(eq(profileFolders.profileId, profileId));
     }
 
+    /**
+     * Put a folder in its place (parent, position, name). Unlike updateFolder, failures are
+     * thrown, and null moves it to the top level.
+     */
+    public async placeFolder(id: number, place: { parentFolderId: number | null; sortOrder: number; name?: string }): Promise<void> {
+        const db = await getDb();
+        await db.update(profileFolders)
+            .set({
+                parentFolderId: place.parentFolderId,
+                sortOrder: place.sortOrder,
+                ...(place.name !== undefined ? {name: place.name} : {}),
+                updatedAt: new Date(),
+            })
+            .where(eq(profileFolders.id, id));
+    }
+
+    /** Rename a folder; throws when the name is taken in that place */
+    public async updateFolderName(id: number, name: string): Promise<void> {
+        const db = await getDb();
+        await db.update(profileFolders).set({name, updatedAt: new Date()}).where(eq(profileFolders.id, id));
+    }
+
+    /**
+     * Delete these folders (only the folders: their mods must have been moved or removed),
+     * in one statement so folders inside each other go together
+     */
+    public async deleteFoldersOnly(ids: number[]): Promise<void> {
+        if (ids.length === 0) return;
+        const db = await getDb();
+        await db.delete(profileFolders).where(inArray(profileFolders.id, ids));
+    }
+
     /** addModToProfile for many mods, a few hundred per statement */
     public async addModsToProfile(rows: Omit<ProfileModData, 'id' | 'createdAt' | 'updatedAt'>[]): Promise<void> {
         if (rows.length === 0) return;

@@ -25,6 +25,7 @@ import {ActivityLog, logActivity} from "@/services/ActivityLog";
 import {DialogProfileService} from "@/services/DialogProfileService.ts";
 import {folderFor, plannedFoldersToCreate, remapFolderIds} from "@/dialogs/AddModDialog/ItemFolders";
 import type {ModInfo} from "@/apis/modio/ModInfo.ts";
+import {listedOrder, placeAddedMods} from "@/dialogs/AddModDialog/PlaceAdded";
 
 let windowInstance: WebviewWindow;
 /** Stops listening for the open window's OK/Cancel (a closed window must not leave its listeners) */
@@ -79,7 +80,7 @@ export async function openWindow(addModType: string = AddModType.LOCAL,
     windowInstance = new WebviewWindow('add-mod-dialog', {
         url: frontendRouteUrl(`/add_mod_dialog?init=${encodeURIComponent(JSON.stringify(initData))}`),
         width: 480,
-        height: 640,
+        height: 760,
         title: t("Add Mod"),
         dragDropEnabled: true,
     });
@@ -106,6 +107,13 @@ export async function openWindow(addModType: string = AddModType.LOCAL,
         // Each mod goes to the folder picked for it, else the dialog's folder
         const folders = await folderLabels();
         const validIds = new Set(folders.keys());
+        // The window's folder was deleted while it was open: the first folder instead (adding into
+        // a folder that doesn't exist fails for every mod)
+        if (validIds.size > 0 && !validIds.has(result.groupId)) {
+            const fallback: number = validIds.values().next().value!;
+            await logActivity('warning', t("addMod.log.folderGone", {folder: folders.get(fallback) ?? ""}), undefined, 'add-mod');
+            result.groupId = fallback;
+        }
         // what the list had before, to tell mods this add brought in as another mod's dependency
         const before = await listedModIds();
         const place = (own: Record<string, number> | undefined) => (item: string): Placed => {
@@ -152,6 +160,14 @@ export async function openWindow(addModType: string = AddModType.LOCAL,
                 break;
             default:
                 break;
+        }
+
+        // Where in their folders the added mods go (end, top, or above a chosen mod)
+        try {
+            await placeAddedMods(before, result.position ?? {at: "end"}, () => listedOrder(result));
+        } catch (error) {
+            console.warn('[AddModDialog] could not put the added mods in place', error);
+            await logActivity('warning', t("addMod.log.notPlaced", {reason: errorText(error)}), undefined, 'add-mod');
         }
 
         if (addProblems > 0) {

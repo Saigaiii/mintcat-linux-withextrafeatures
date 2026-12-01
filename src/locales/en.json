@@ -1861,5 +1861,14 @@
     "missingLocal.downloadedNewer": "Downloaded {{name}} from Pak Hub. The upload you had is gone, so this is the newest one",
     "missingLocal.downloadGone": "{{name}} is no longer in its Pak Hub post",
     "missingLocal.downloadFailed": "Couldn't download {{name}}: {{reason}}",
-    "repoUpdate.fileInUse": "{{name}} in your list already uses that file"
+    "repoUpdate.fileInUse": "{{name}} in your list already uses that file",
+    "addMod.position": "Place in the folder",
+    "addMod.positionEnd": "At the end of the folder",
+    "addMod.positionStart": "At the top of the folder",
+    "addMod.positionAbove": "Above a mod in it",
+    "addMod.positionHint": "Higher in the list wins when mods change the same files. The #number is the mod's install position.",
+    "addMod.positionHintOther": "Mods going to another folder go to its top or end (“above a mod” only applies in this folder).",
+    "addMod.folderGone": "The folder picked here was deleted, so the mods now go to “{{folder}}”.",
+    "addMod.log.folderGone": "The folder picked in Add Mod no longer exists: added to “{{folder}}” instead",
+    "addMod.log.notPlaced": "The added mods stayed at the end of their folder: {{reason}}"
 }

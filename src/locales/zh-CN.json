@@ -1858,5 +1858,14 @@
 	"missingLocal.downloadedNewer": "已从 Pak Hub 下载 {{name}}。你原有的上传已不存在，因此这是最新的一个",
 	"missingLocal.downloadGone": "{{name}} 已不在其 Pak Hub 帖子中",
 	"missingLocal.downloadFailed": "无法下载 {{name}}：{{reason}}",
-	"repoUpdate.fileInUse": "列表中的 {{name}} 已在使用该文件"
+	"repoUpdate.fileInUse": "列表中的 {{name}} 已在使用该文件",
+	"addMod.position": "在文件夹中的位置",
+	"addMod.positionEnd": "文件夹末尾",
+	"addMod.positionStart": "文件夹顶部",
+	"addMod.positionAbove": "放在某个模组上方",
+	"addMod.positionHint": "当多个模组修改同一文件时，列表中靠上的优先。#数字 是模组的安装位置。",
+	"addMod.positionHintOther": "放入其他文件夹的模组会放在该文件夹的顶部或末尾（“放在某个模组上方”只适用于此文件夹）。",
+	"addMod.folderGone": "此处选择的文件夹已被删除，模组将改为放入“{{folder}}”。",
+	"addMod.log.folderGone": "添加模组时选择的文件夹已不存在：已改为添加到“{{folder}}”",
+	"addMod.log.notPlaced": "添加的模组留在了所在文件夹的末尾：{{reason}}"
 }

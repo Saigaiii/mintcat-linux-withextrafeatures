@@ -3,6 +3,7 @@ import { ProfileTreeType, ProfileTreeGroupType } from '@/models/profile/types';
 import type { ProfileData, ProfileModData } from '@/storage/dao/ProfileDAO';
 import { StorageAPI } from '@/storage';
 import type { CompleteModData } from '@/storage/dao/ModDAO';
+import { planTreeSave, type SavedFolder } from '@/services/TreeSavePlan';
 
 /**
  * ProfileTreeService
@@ -70,19 +71,134 @@ export class ProfileTreeService {
     public async saveProfileTree(root: ProfileTreeItem, profileId: number): Promise<void> {
         const profileDAO = await StorageAPI.getProfiles();
 
+        // The tree is written over what is saved, and every folder keeps its id: other parts of
+        // MINTCAT (an open Add Mod window, the remembered folder) refer to folders by id, and
+        // clearing and re-making them (as before) gave all of them new ids on every drag.
+        // Folders new in the tree are made, folders gone from it deleted once they're empty.
+        // Nothing is cleared first, so a failure part way leaves the list as it was, or partly
+        // reordered, never emptied.
+        const saved = new Map<number, SavedFolder>();
+        for (const f of await profileDAO.getProfileFolders(profileId)) {
+            if (f.id != null) saved.set(f.id, {name: f.name, parentFolderId: f.parentFolderId ?? null, sortOrder: f.sortOrder ?? 0});
+        }
+        const existing = new Set(saved.keys());
+        const plan = planTreeSave(root.children, saved);
+        const ids = new Map<number, number>();
+        for (const id of existing) ids.set(id, id);
+        // Names taken in each place right now (folders inside one folder need different names;
+        // the top level doesn't care). A folder that would take a name still in use somewhere
+        // that's about to change goes through a temporary name, renamed at the end.
+        const taken = new Map<string, number>();
+        const placeKey = (parentId: number | null, name: string) => `${parentId}\u0000${name}`;
+        for (const [id, f] of saved) {
+            if (f.parentFolderId != null) taken.set(placeKey(f.parentFolderId, f.name), id);
+        }
+        const nameFor = (id: number | null, parentId: number | null, name: string): string | null => {
+            if (parentId == null) return name;
+            const holder = taken.get(placeKey(parentId, name));
+            return holder == null || holder === id ? name : null;
+        };
+        const made: number[] = [];
+        /** final names to give once every folder is where it belongs */
+        const names: { id: number; name: string }[] = [];
         try {
-            // Clear the profile's tree and write it again. Folders go in one at a time (their
-            // new ids are needed), the mods all together afterwards: a few backend calls
-            // instead of two per mod.
-            await profileDAO.clearProfileTree(profileId);
-            const modRows: Omit<ProfileModData, 'id' | 'createdAt' | 'updatedAt'>[] = [];
-            await this.saveProfileTreeItems(root.children, profileDAO, profileId, null, 0, modRows);
-            await profileDAO.addModsToProfile(modRows);
-
+            // 1. new folders, parents first
+            for (const folder of plan.folders) {
+                if (folder.existing) continue;
+                const parentFolderId = folder.parentKey != null ? ids.get(folder.parentKey) ?? null : null;
+                const free = nameFor(null, parentFolderId, folder.name);
+                const created = await profileDAO.createFolder({
+                    profileId,
+                    name: free ?? `\u0001new${folder.key}`,
+                    parentFolderId,
+                    folderType: 'custom',
+                    sortOrder: folder.sortOrder,
+                });
+                if (!created?.id) throw new Error(`folder "${folder.name}" was not saved`);
+                ids.set(folder.key, created.id);
+                made.push(created.id);
+                if (free == null) names.push({id: created.id, name: folder.name});
+                else if (parentFolderId != null) taken.set(placeKey(parentFolderId, folder.name), created.id);
+            }
         } catch (error) {
+            // nothing points at these yet
+            await profileDAO.deleteFoldersOnly(made).catch(() => undefined);
             console.error('[ProfileTreeService] Failed to save profile tree:', error);
             throw error;
         }
+        try {
+            // 2. folders already saved that moved, were renamed or changed position
+            for (const folder of plan.folders) {
+                if (!folder.existing || !folder.changed) continue;
+                const parentFolderId = folder.parentKey != null ? ids.get(folder.parentKey) ?? null : null;
+                const before = saved.get(folder.key)!;
+                let name = folder.name;
+                if (folder.changedPlaceOrName) {
+                    if (before.parentFolderId != null) taken.delete(placeKey(before.parentFolderId, before.name));
+                    const free = nameFor(folder.key, parentFolderId, folder.name);
+                    if (free == null) {
+                        name = `\u0001moved${folder.key}`;
+                        names.push({id: folder.key, name: folder.name});
+                    } else if (parentFolderId != null) {
+                        taken.set(placeKey(parentFolderId, folder.name), folder.key);
+                    }
+                }
+                await profileDAO.placeFolder(folder.key, {parentFolderId, sortOrder: folder.sortOrder, name});
+            }
+            // 3. mods: only those whose folder, position or state changed, all together; mods no
+            //    longer in the tree out
+            const current = new Map((await profileDAO.getProfileMods(profileId)).map(m => [m.modId, m]));
+            const wanted = new Map<number, Omit<ProfileModData, 'id' | 'createdAt' | 'updatedAt'>>();
+            for (const mod of plan.mods) {
+                // the same mod twice: the later one wins
+                wanted.set(mod.modId, {
+                    profileId,
+                    modId: mod.modId,
+                    parentFolderId: mod.folderKey != null ? ids.get(mod.folderKey) : undefined,
+                    sortOrder: mod.sortOrder,
+                    isEnabled: mod.enabled,
+                    usedVersion: mod.usedVersion,
+                });
+            }
+            const rows = [...wanted.values()].filter(row => {
+                const now = current.get(row.modId);
+                return !now || (now.parentFolderId ?? null) !== (row.parentFolderId ?? null)
+                    || (now.sortOrder ?? 0) !== (row.sortOrder ?? 0) || (now.isEnabled ?? true) !== (row.isEnabled ?? true)
+                    || (now.usedVersion ?? "") !== (row.usedVersion ?? "");
+            });
+            await profileDAO.addModsToProfile(rows);
+            const gone = [...current.keys()].filter(id => !wanted.has(id));
+            if (gone.length > 0 && !(await profileDAO.removeModsFromProfile(profileId, gone))) {
+                throw new Error("mods taken out of the list were not removed");
+            }
+            // 4. folders gone from the tree (now empty)
+            await profileDAO.deleteFoldersOnly([...existing].filter(id => !plan.keptExisting.has(id)));
+        } catch (error) {
+            console.error('[ProfileTreeService] Failed to save profile tree:', error);
+            throw error;
+        } finally {
+            // 5. real names for folders that went through a temporary one (also after a
+            //    failure: no folder may keep a temporary name)
+            for (const {id, name} of names) {
+                await this.nameFolder(profileDAO, id, name);
+            }
+        }
+    }
+
+    /**
+     * Give a folder its name; when another folder in the same place has it already (two folders
+     * of one name in the tree), "name (2)", "name (3)", …
+     */
+    private async nameFolder(profileDAO: any, id: number, name: string): Promise<void> {
+        for (let n = 1; n < 50; n++) {
+            try {
+                await profileDAO.updateFolderName(id, n === 1 ? name : `${name} (${n})`);
+                return;
+            } catch {
+                // taken: the next number
+            }
+        }
+        console.error(`[ProfileTreeService] could not name folder ${id} "${name}"`);
     }
 
     // ====================================
@@ -391,55 +507,6 @@ export class ProfileTreeService {
 
         return null;
     }
-
-
-    /**
-     * 递归保存 profile tree items
-     * Migrated from ProfileViewModel.saveProfileTreeItems
-     */
-    private async saveProfileTreeItems(
-        items: ProfileTreeItem[],
-        profileDAO: any,
-        profileId: number,
-        parentFolderId: number | null,
-        sortOrder: number,
-        modRows: Omit<ProfileModData, 'id' | 'createdAt' | 'updatedAt'>[]
-    ): Promise<void> {
-        for (let i = 0; i < items.length; i++) {
-            const item = items[i];
-
-            if (item.type === ProfileTreeType.FOLDER) {
-                const folder = await profileDAO.createFolder({
-                    profileId,
-                    name: item.name,
-                    parentFolderId,
-                    folderType: 'custom',
-                    sortOrder: sortOrder + i
-                });
-
-                if (folder) {
-                    await this.saveProfileTreeItems(
-                        item.children,
-                        profileDAO,
-                        profileId,
-                        folder.id!,
-                        0,
-                        modRows
-                    );
-                }
-            } else if (item.type === ProfileTreeType.ITEM) {
-                modRows.push({
-                    profileId,
-                    modId: item.id,
-                    parentFolderId: parentFolderId ?? undefined,
-                    sortOrder: sortOrder + i,
-                    isEnabled: item.enabled,
-                    usedVersion: item.usedVersion
-                });
-            }
-        }
-    }
-
 
 
     /**
