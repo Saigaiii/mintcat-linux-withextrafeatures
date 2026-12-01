@@ -25,7 +25,7 @@ import {ActivityLog, logActivity} from "@/services/ActivityLog";
 import {DialogProfileService} from "@/services/DialogProfileService.ts";
 import {folderFor, plannedFoldersToCreate, remapFolderIds} from "@/dialogs/AddModDialog/ItemFolders";
 import type {ModInfo} from "@/apis/modio/ModInfo.ts";
-import {listedOrder, placeAddedMods} from "@/dialogs/AddModDialog/PlaceAdded";
+import {listedMods, placeAddedMods} from "@/dialogs/AddModDialog/PlaceAdded";
 
 let windowInstance: WebviewWindow;
 /** Stops listening for the open window's OK/Cancel (a closed window must not leave its listeners) */
@@ -79,8 +79,8 @@ export async function openWindow(addModType: string = AddModType.LOCAL,
 
     windowInstance = new WebviewWindow('add-mod-dialog', {
         url: frontendRouteUrl(`/add_mod_dialog?init=${encodeURIComponent(JSON.stringify(initData))}`),
-        width: 480,
-        height: 760,
+        width: 640,
+        height: 640,
         title: t("Add Mod"),
         dragDropEnabled: true,
     });
@@ -162,9 +162,9 @@ export async function openWindow(addModType: string = AddModType.LOCAL,
                 break;
         }
 
-        // Where in their folders the added mods go (end, top, or above a chosen mod)
+        // Where in its folder each added mod goes (end, top, or above the mod chosen for it)
         try {
-            await placeAddedMods(before, result.position ?? {at: "end"}, () => listedOrder(result));
+            await placeAddedMods(before, () => listedMods(result));
         } catch (error) {
             console.warn('[AddModDialog] could not put the added mods in place', error);
             await logActivity('warning', t("addMod.log.notPlaced", {reason: errorText(error)}), undefined, 'add-mod');

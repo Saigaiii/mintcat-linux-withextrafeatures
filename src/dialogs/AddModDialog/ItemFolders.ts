@@ -4,6 +4,8 @@
  * so a file or link removed and added again keeps the folder picked for it.
  */
 
+import type {ListedMod, PositionChoices} from "@/dialogs/AddModDialog/AddPosition";
+
 export type FolderOverrides = Record<string, number>;
 
 export const itemKey = {
@@ -23,6 +25,16 @@ export interface ItemFolders {
     report(prefix: string, keys: string[]): void;
     /** Make a new folder for the mod with this key */
     newFolder?(key: string): void;
+    /** Where in its folder each mod goes (shown next to its folder) */
+    positions?: ItemPositions;
+}
+
+/** What the tabs get to show a place choice (end / top / above a mod) next to each mod */
+export interface ItemPositions {
+    choices: PositionChoices;
+    /** The profile's mods by folder (not read yet: only end and top) */
+    modsByFolder?: Map<number, ListedMod[]>;
+    set(key: string, value: string): void;
 }
 
 /** Pick a folder for one mod; picking the dialog's folder makes it follow that folder again */

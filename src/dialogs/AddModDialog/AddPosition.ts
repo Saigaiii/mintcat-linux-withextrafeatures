@@ -1,17 +1,18 @@
 /**
- * Where added mods go inside their folder: at its end (as before), at its start, or right above
- * a chosen mod. Higher in the list wins when mods change the same files, so this decides which
- * mod wins. Kept free of storage and UI so it can be tested on its own.
+ * Where an added mod goes inside its folder: at its end (as before), at its top, or right above
+ * a chosen mod. Each mod in the Add Mod window has its own choice, next to its folder. Higher in
+ * the list wins when mods change the same files, so this decides which mod wins. Kept free of
+ * storage and UI so it can be tested on its own.
  */
 
 export type AddPosition =
     | { at: "end" }
     | { at: "start" }
-    /** Above this mod (only in its folder; mods going to other folders go to their end) */
+    /** Above this mod (only in that folder; a mod that ends up in another folder goes to its end) */
     | { at: "above"; modId: number; folderId: number };
 
-/** The Add Mod window remembers "start"/"end" (not a chosen mod) */
-export const ADD_POSITION_KEY = "add-mod-dialog-position";
+/** Each mod's choice in the window, by item key ("end", "start" or "above:<mod id>"); none: end */
+export type PositionChoices = Record<string, string>;
 
 /** The position chooser's value: "end", "start" or "above:<mod id>" */
 export function positionValue(position: AddPosition): string {
@@ -26,20 +27,53 @@ export function parsePosition(value: string | null | undefined, folderId: number
     return {at: "end"};
 }
 
+/** A choice still possible in `folderId`: "above" a mod that isn't (or no longer) there is "end" */
+export function positionIn(value: string | undefined, folderId: number, mods: Map<number, ListedMod[]> | undefined): string {
+    if (value === "start") return value;
+    const m = /^above:(\d+)$/.exec(value ?? "");
+    if (!m) return "end";
+    return (mods?.get(folderId) ?? []).some(x => x.modId === Number(m[1])) ? value! : "end";
+}
+
 /**
- * A folder's mods (ids, top to bottom) once `added` are put at `position` among the `others`
- * (the mods already there, in their order). `added` keep their own order.
+ * The positions of the given items (file paths, links, mod.io ids) that aren't "end", by item,
+ * each checked against the folder the item goes to
  */
-export function orderWithAdded(others: number[], added: number[], position: AddPosition, folderId: number): number[] {
-    const rest = others.filter(id => !added.includes(id));
-    let at = rest.length;
-    if (position.at === "start") {
-        at = 0;
-    } else if (position.at === "above" && position.folderId === folderId) {
-        const i = rest.indexOf(position.modId);
-        if (i >= 0) at = i;
+export function ownPositions<T extends string | number>(items: T[], keyOf: (item: T) => string, choices: PositionChoices,
+                                                        folderOf: (key: string) => number,
+                                                        mods: Map<number, ListedMod[]> | undefined): Record<string, AddPosition> {
+    const result: Record<string, AddPosition> = {};
+    for (const item of items) {
+        const key = keyOf(item);
+        if (choices[key] == null) continue;
+        const folderId = folderOf(key);
+        const value = positionIn(choices[key], folderId, mods);
+        if (value !== "end") result[String(item)] = parsePosition(value, folderId);
     }
-    return [...rest.slice(0, at), ...added, ...rest.slice(at)];
+    return result;
+}
+
+/**
+ * A folder's mods (ids, top to bottom) once the `added` ones are put where each asked to go among
+ * the `others` (the mods already there, in their order). Added mods going to the same spot keep
+ * their order in `added`; "above" a mod that isn't in this folder means the end.
+ */
+export function orderWithPlaced(others: number[], added: { modId: number; position: AddPosition }[], folderId: number): number[] {
+    const addedIds = new Set(added.map(a => a.modId));
+    const rest = others.filter(id => !addedIds.has(id));
+    const indexOf = new Map(rest.map((id, i) => [id, i]));
+    // the added mods going right above rest[i] (i = rest.length: at the end)
+    const at: number[][] = Array.from({length: rest.length + 1}, () => []);
+    for (const {modId, position} of added) {
+        let i = rest.length;
+        if (position.at === "start") i = 0;
+        else if (position.at === "above" && position.folderId === folderId) i = indexOf.get(position.modId) ?? rest.length;
+        at[i].push(modId);
+    }
+    const order: number[] = [];
+    rest.forEach((id, i) => order.push(...at[i], id));
+    order.push(...at[rest.length]);
+    return order;
 }
 
 /** A mod as the position chooser lists it */

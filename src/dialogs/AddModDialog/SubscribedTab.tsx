@@ -97,7 +97,7 @@ export const SubscribedTab = React.forwardRef(({folders}: { folders?: ItemFolder
             <List
                 size="small"
                 dataSource={mods}
-                style={{maxHeight: window.innerHeight - 515, overflow: "auto"}}
+                style={{maxHeight: window.innerHeight - 380, overflow: "auto"}}
                 renderItem={(item) => (
                     <List.Item>
                         <Flex justify="space-between" align="center" gap="small" style={{width: "100%"}}>

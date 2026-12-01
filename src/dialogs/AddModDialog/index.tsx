@@ -25,7 +25,7 @@ import {
     setItemFolder,
     withPlannedFolders,
 } from "@/dialogs/AddModDialog/ItemFolders";
-import {ADD_POSITION_KEY, type ListedMod, parsePosition} from "@/dialogs/AddModDialog/AddPosition";
+import {type ListedMod, ownPositions, type PositionChoices} from "@/dialogs/AddModDialog/AddPosition";
 
 export enum AddModType {
     ONLINE = "online",
@@ -34,15 +34,6 @@ export enum AddModType {
 }
 
 export const LAST_SELECTED_GROUP_KEY = 'add-mod-dialog-last-group-id';
-
-/** "start" or "end", as chosen last time (a chosen mod isn't remembered) */
-function rememberedPosition(): string {
-    try {
-        return localStorage.getItem(ADD_POSITION_KEY) === "start" ? "start" : "end";
-    } catch {
-        return "end";
-    }
-}
 
 interface AddModDialogStates {
     addModType?: string;
@@ -61,8 +52,8 @@ interface AddModDialogStates {
     folderList?: LabeledFolder[];
     /** Folders made here; created on OK (only those mods go to) */
     plannedFolders?: PlannedFolder[];
-    /** Where in the folder the mods go: "end", "start" or "above:<mod id>" */
-    position?: string;
+    /** Where in its folder each mod goes ("start" or "above:<mod id>"), by item key; none: the end */
+    positionChoices?: PositionChoices;
     /** The profile's mods by folder, for "above a mod" */
     modsByFolder?: Map<number, ListedMod[]>;
 }
@@ -106,6 +97,7 @@ export class AddModDialog extends BasePage<any, AddModDialogStates> {
             groupId: 0,
             groupOptions: [],
             folderOverrides: {},
+            positionChoices: {},
             itemKeys: {},
             folderList: [],
             plannedFolders: [],
@@ -146,6 +138,16 @@ export class AddModDialog extends BasePage<any, AddModDialogStates> {
     }
 
     @autoBind
+    private setItemPosition(key: string, value: string) {
+        this.setState(prev => {
+            const next = {...(prev.positionChoices ?? {})};
+            if (value === "end") delete next[key];
+            else next[key] = value;
+            return {positionChoices: next};
+        });
+    }
+
+    @autoBind
     private reportItems(prefix: string, keys: string[]) {
         this.setState(prev => {
             const current = prev.itemKeys?.[prefix] ?? [];
@@ -175,7 +177,20 @@ export class AddModDialog extends BasePage<any, AddModDialogStates> {
             set: this.setItemFolder,
             report: this.reportItems,
             newFolder: this.newFolder,
+            positions: {
+                choices: this.state.positionChoices ?? {},
+                modsByFolder: this.state.modsByFolder,
+                set: this.setItemPosition,
+            },
         };
+    }
+
+    /** The folder a mod goes to: its own (if still listed), else the dialog's */
+    @autoBind
+    private folderOfItem(key: string): number {
+        const groupId = this.state.groupId ?? 0;
+        const own = this.state.folderOverrides?.[key];
+        return own != null && (this.state.groupOptions ?? []).some(o => o.value === own) ? own : groupId;
     }
 
 
@@ -217,9 +232,11 @@ export class AddModDialog extends BasePage<any, AddModDialogStates> {
 
         const overrides = this.state.folderOverrides ?? {};
         const groupId = this.state.groupId!;
+        const choices = this.state.positionChoices ?? {};
+        const placeOf = <T extends string | number>(items: T[], keyOf: (item: T) => string) =>
+            ownPositions(items, keyOf, choices, this.folderOfItem, this.state.modsByFolder);
         await emitEvent('add-mod-dialog-ok', {
             groupId,
-            position: parsePosition(this.positionIn(this.state.position, groupId, this.state.modsByFolder), groupId),
             newFolders: this.state.plannedFolders ?? [],
             addModType: this.state.addModType!,
             list: list,
@@ -229,8 +246,11 @@ export class AddModDialog extends BasePage<any, AddModDialogStates> {
                 localList,
                 localFolders: ownFolders(localList, itemKey.local, overrides, groupId),
                 onlineFolders: ownFolders(onlineList, itemKey.link, overrides, groupId),
+                localPositions: placeOf(localList, itemKey.local),
+                onlinePositions: placeOf(onlineList, itemKey.link),
             } : {
                 subscribedFolders: ownFolders((modInfoList ?? []).map((m: any) => String(m.id)), itemKey.modio, overrides, groupId),
+                subscribedPositions: placeOf((modInfoList ?? []).map((m: any) => String(m.id)), itemKey.modio),
             }),
         });
     }
@@ -277,30 +297,9 @@ export class AddModDialog extends BasePage<any, AddModDialogStates> {
         this.setState(prev => ({
             groupId: value,
             folderOverrides: followNewDefault(prev.folderOverrides ?? {}, value),
-            position: this.positionIn(prev.position, value, prev.modsByFolder),
         }));
         // 缓存用户选择的文件夹 (a new folder is remembered once it's created)
         if (value > 0) localStorage.setItem(LAST_SELECTED_GROUP_KEY, String(value));
-    }
-
-    /** A position still possible in `folderId` ("above" a mod that isn't there: the remembered one) */
-    private positionIn(position: string | undefined, folderId: number | undefined, mods: Map<number, ListedMod[]> | undefined): string {
-        const m = /^above:(\d+)$/.exec(position ?? "");
-        if (!m) return position ?? rememberedPosition();
-        const inFolder = mods?.get(folderId ?? 0) ?? [];
-        return inFolder.some(x => x.modId === Number(m[1])) ? position! : rememberedPosition();
-    }
-
-    @autoBind
-    private onPositionChange(value: string) {
-        this.setState({position: value});
-        if (value === "start" || value === "end") {
-            try {
-                localStorage.setItem(ADD_POSITION_KEY, value);
-            } catch {
-                // not remembered
-            }
-        }
     }
 
     /** The mods of each folder, for "above a mod" (read again whenever the window is shown) */
@@ -308,10 +307,7 @@ export class AddModDialog extends BasePage<any, AddModDialogStates> {
     private async loadFolderMods() {
         try {
             const byFolder = await this.dialogProfileService.getActiveProfileModsByFolder();
-            this.setState(prev => ({
-                modsByFolder: byFolder,
-                position: this.positionIn(prev.position, prev.groupId, byFolder),
-            }));
+            this.setState({modsByFolder: byFolder});
         } catch (error) {
             console.warn('[AddModDialog] could not read the mods of the folders', error);
         }
@@ -469,19 +465,6 @@ export class AddModDialog extends BasePage<any, AddModDialogStates> {
         }
     }
 
-    /** At the end / at the top / above one of the chosen folder's mods (with its install position) */
-    private positionOptions() {
-        const mods = this.state.modsByFolder?.get(this.state.groupId ?? 0) ?? [];
-        return [
-            {label: t("addMod.positionEnd"), value: "end"},
-            {label: t("addMod.positionStart"), value: "start"},
-            ...(mods.length > 0 ? [{
-                label: t("addMod.positionAbove"),
-                options: mods.map(m => ({label: `#${m.position}  ${m.name}`, value: `above:${m.modId}`})),
-            }] : []),
-        ];
-    }
-
     render() {
         const folders = this.itemFolders();
         const elsewhere = countElsewhere(folders.overrides, this.submittedKeys(), folders.defaultId);
@@ -550,17 +533,6 @@ export class AddModDialog extends BasePage<any, AddModDialogStates> {
                                 {t("newFolder.button")}
                             </Button>
                         </Flex>
-                    </Form.Item>
-                    <Form.Item label={t("addMod.position")}
-                               extra={elsewhere > 0 ? t("addMod.positionHintOther") : t("addMod.positionHint")}>
-                        <Select value={this.positionIn(this.state.position, this.state.groupId, this.state.modsByFolder)}
-                                options={this.positionOptions()}
-                                onChange={this.onPositionChange}
-                                showSearch
-                                optionFilterProp="label"
-                                data-testid="add-position"
-                                style={{width: "100%"}}
-                        />
                     </Form.Item>
                 </Form>
                 <Flex gap={"large"}
